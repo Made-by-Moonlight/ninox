@@ -41,6 +41,17 @@ pub struct WorkerLaunch {
     /// path so an older binary draining the queue still lands it right.
     #[serde(default)]
     pub brain:            Option<BrainSet>,
+    /// Set for work-pool tasks: the worktree checks out `branch` (created
+    /// from `start_point` the first time) instead of a branch named after
+    /// the session, so a retry in a fresh session continues the same branch.
+    #[serde(default)]
+    pub pool:             Option<PoolWorktree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolWorktree {
+    pub branch:      String,
+    pub start_point: String,
 }
 
 /// `cli::spawn_orchestrator_common` after validation.

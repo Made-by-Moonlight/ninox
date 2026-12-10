@@ -440,6 +440,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The pull-based work pool: register, list and (as a worker) finish tasks
+    Task {
+        #[command(subcommand)]
+        action: crate::task_cli::TaskAction,
+    },
+    /// Pool-mode orchestrator setup
+    Pool {
+        #[command(subcommand)]
+        action: crate::task_cli::PoolAction,
+    },
     /// List idle live workers grouped by orchestrator — how long idle, what
     /// each waits on, and its (cached) worktree disk use. Reads stored
     /// state only; never calls GitHub.
@@ -1686,6 +1696,19 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
         return Ok(ControlFlow::Continue(()));
     }
 
+    // Pool commands are plain HTTP clients of the server: no store, no tmux,
+    // no wrapper setup, so workers can call them mid-session cheaply.
+    if let Some(Command::Task { action }) = command {
+        let port = args.port.unwrap_or_else(|| AppConfig::load_or_default().port);
+        println!("{}", crate::task_cli::run_task(action, port).await?);
+        return Ok(ControlFlow::Continue(()));
+    }
+    if let Some(Command::Pool { action }) = command {
+        let port = args.port.unwrap_or_else(|| AppConfig::load_or_default().port);
+        println!("{}", crate::task_cli::run_pool(action, port).await?);
+        return Ok(ControlFlow::Continue(()));
+    }
+
     if let Some(Command::Capabilities { worker, orchestrator, json }) = command {
         let filter = match (worker, orchestrator) {
             (true, false) => Some(Audience::Worker),
@@ -2145,6 +2168,9 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
         // Same story as Open/Close/List: handled by the early return above.
         Some(Command::Capabilities { .. }) => {
             unreachable!("Capabilities short-circuits and returns earlier in main()")
+        }
+        Some(Command::Task { .. } | Command::Pool { .. }) => {
+            unreachable!("Task/Pool short-circuit and return earlier in dispatch()")
         }
         Some(Command::Idle { .. }) => {
             unreachable!("Idle short-circuits and returns earlier in main()")
@@ -3141,6 +3167,7 @@ async fn run_spawn_opts(
         ninox_brain: Some(brain.write_str()),
         ninox_config: std::env::var("NINOX_CONFIG").ok(),
         brain: Some(brain),
+        pool: None,
     };
     let spawned = admit_and_launch_worker(&store, &config, plan, no_queue).await?;
     match spawned.queued {
@@ -3190,7 +3217,7 @@ pub(crate) async fn launch_cli_worker(
     let brain = plan.brain_set();
     let crate::session_queue::WorkerLaunch {
         id, workspace, prompt, orchestrator_id, agent, success_criteria: resolved_criteria,
-        ninox_brain, ninox_config, ..
+        ninox_brain, ninox_config, pool, ..
     } = plan;
     let brain_reads_env = brain.as_ref().map(|b| b.reads_env_value());
     let registry = config.registry();
@@ -3202,11 +3229,13 @@ pub(crate) async fn launch_cli_worker(
 
     // Create an isolated git worktree so workers don't share a branch.
     // Falls back to the shared workspace if the repo check fails (e.g. not git).
-    let effective_workspace = match create_worker_worktree(
-        &workspace, &id,
-        config.send_mechanism() == SendMechanism::Inbox,
-        config,
-    ).await {
+    let worktree = match &pool {
+        Some(p) => crate::spawn_util::create_pool_worktree(
+            &workspace, &id, &p.branch, &p.start_point, config.send_mechanism() == SendMechanism::Inbox, config,
+        ).await,
+        None => create_worker_worktree(&workspace, &id, config.send_mechanism() == SendMechanism::Inbox, config).await,
+    };
+    let effective_workspace = match worktree {
         Ok(path) => path,
         Err(e) => {
             tracing::warn!("worktree creation failed for {id}, using shared workspace: {e}");
@@ -5294,6 +5323,19 @@ async fn run_complete_with_github(
             "'{session_id}' is an orchestrator — orchestrators are never self-reaped by \
              `ninox complete`"
         );
+    }
+
+    // Inside a work-pool session, completing means handing the task over
+    // (`ninox task done`): the pool's driver ends the session afterwards.
+    if config.pool.enabled && ninox_core::pool::is_pool_session_id(&session_id) {
+        let dir = session.workspace_path.clone().map(std::path::PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let client = ninox_core::pool::client::PoolClient::local(port);
+        if let Some(msg) = crate::task_cli::pool_complete(&client, &session_id, &dir, &summary).await? {
+            println!("{msg}");
+            return Ok(());
+        }
     }
 
     let completion_review = session.worker_type.as_deref()
@@ -7691,7 +7733,8 @@ pub async fn bootstrap(
             let mut poller = Poller::new(engine.clone())
                 .with_fleet_restorer(fleet::auto_restorer(Arc::clone(&store)))
                 .with_queue_launcher(crate::session_queue::queue_launcher(Arc::clone(&store)))
-                .with_plan_advancer(crate::ghost_accept::plan_advancer(Arc::clone(&store)));
+                .with_plan_advancer(crate::ghost_accept::plan_advancer(Arc::clone(&store)))
+                .with_pool_driver(crate::pool_driver::driver(Arc::clone(&store)));
             if already_running {
                 poller = poller.with_external_github_daemon(port);
             }
@@ -8414,7 +8457,7 @@ mod permission_mode_agreement_tests {
         WorkerLaunch {
             id: "w".into(), workspace: "/ws".into(), display_name: "w".into(), summary: None, prompt: "p".into(),
             orchestrator_id: Some("o".into()), agent: agent(), worker_type: Some(worker_type.into()),
-            success_criteria: Vec::new(), started_at: 0, ninox_brain: None, ninox_config: None, brain: None,
+            success_criteria: Vec::new(), started_at: 0, ninox_brain: None, ninox_config: None, brain: None, pool: None,
         }
     }
 
@@ -8495,7 +8538,7 @@ mod brain_set_queue_tests {
             id: "w".into(), workspace: "/ws".into(), display_name: "w".into(), summary: None, prompt: "p".into(),
             orchestrator_id: Some("o".into()), agent: ninox_core::config::AgentConfig { harness: "claude-code".into(), model: None }, worker_type: None,
             success_criteria: Vec::new(), started_at: 0, ninox_brain: ninox_brain.map(str::to_string),
-            ninox_config: None, brain,
+            ninox_config: None, brain, pool: None,
         }
     }
 

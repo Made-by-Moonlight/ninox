@@ -434,6 +434,14 @@ pub const REGISTRY: &[Capability] = &[
         enabled: |_| true,
         hook: None,
     },
+    Capability {
+        name: "pool-task",
+        audience: Audience::Both,
+        orchestrator_md: Some(include_str!("../skills/orchestrator/pool-task.md")),
+        worker_md: Some(include_str!("../skills/worker/pool-task.md")),
+        enabled: |cfg| cfg.pool.enabled,
+        hook: None,
+    },
 ];
 
 /// Placeholder for the invoking `ninox` binary path in orchestrator markdown.
@@ -570,6 +578,7 @@ mod tests {
                 "worker-type",
                 "grants",
                 "message-topic",
+                "pool-task",
             ]
         );
         let worker: Vec<_> = for_audience(Audience::Worker).map(|c| c.name).collect();
@@ -578,6 +587,7 @@ mod tests {
             vec![
                 "disk-full", "brain", "watch-pr", "finish-task", "worker-status", "fleet-recovery", "restart-session",
                 "pr-watch-enforcement", "whoami", "user-request", "worker-type", "grants", "message-topic",
+                "pool-task",
             ]
         );
     }
@@ -631,10 +641,19 @@ mod tests {
     }
 
     #[test]
+    fn pool_task_is_gated_on_pool_enabled() {
+        let mut cfg = AppConfig::default();
+        let cap = REGISTRY.iter().find(|c| c.name == "pool-task").unwrap();
+        assert!(!(cap.enabled)(&cfg));
+        cfg.pool.enabled = true;
+        assert!((cap.enabled)(&cfg));
+    }
+
+    #[test]
     fn everything_else_is_always_enabled() {
         let cfg = AppConfig::default();
         for cap in REGISTRY.iter().filter(|c| {
-            c.name != "watch-pr" && c.name != "remote-machines" && c.name != "whoami"
+            c.name != "watch-pr" && c.name != "remote-machines" && c.name != "whoami" && c.name != "pool-task"
         }) {
             assert!((cap.enabled)(&cfg), "{} must be always-on", cap.name);
         }

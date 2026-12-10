@@ -36,6 +36,7 @@ pub mod model_resolution;
 pub mod orchestrator_auth;
 pub mod orchestrator_root;
 pub mod plugin;
+pub mod pool;
 pub mod pr_events;
 pub mod grant_matcher;
 pub mod grants;

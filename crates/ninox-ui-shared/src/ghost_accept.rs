@@ -356,6 +356,7 @@ async fn spawn_node(
         ninox_brain: Some(brain.write_str()),
         ninox_config: std::env::var("NINOX_CONFIG").ok(),
         brain: Some(brain),
+        pool: None,
     };
     crate::cli::admit_and_launch_worker(store, config, launch, false).await
 }

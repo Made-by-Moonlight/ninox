@@ -23,6 +23,9 @@ mod queue;
 #[path = "store_tasks.rs"]
 mod tasks;
 
+#[path = "store_pool.rs"]
+mod pool;
+
 #[path = "store_resets.rs"]
 mod resets;
 pub use resets::{ResetRow, ResetState};
@@ -56,6 +59,7 @@ mod grants;
 pub use grants::{hash_text, normalize_ws, Grant, GrantState, GrantUse, UserPrompt, PROMPT_RETENTION_SECS};
 pub use notifications::StoredNotification;
 pub use messages::{MessageClock, UnreachableHeld};
+pub use pool::{ClaimKind, PoolOrchestrator, TaskFilter};
 pub use queue::{Admission, AdmitError, HeldMessage, NewQueueEntry, QueueEntry, QueueKind, QueueState};
 
 pub struct Store {
@@ -229,6 +233,7 @@ impl Store {
         harness_auth::migrate(&conn)?;
         queue::migrate(&conn)?;
         tasks::migrate(&conn)?;
+        pool::migrate(&conn)?;
         ghost::migrate(&conn)?;
         messages::migrate(&conn)?;
         threads::migrate(&conn)?;

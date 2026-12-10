@@ -599,6 +599,28 @@ pub async fn create_worker_worktree(
     .context("worktree creation task panicked")?
 }
 
+/// A work-pool task's worktree: `{repo}/.claude/worktrees/{session_id}` on
+/// the task's own `branch` (cut from `start_point` the first time). Any
+/// earlier worktree still holding the branch is removed first so a retry in
+/// a fresh session can check it out.
+pub async fn create_pool_worktree(
+    repo: &str, session_id: &str, branch: &str, start_point: &str, inbox_enabled: bool,
+    config: &ninox_core::config::AppConfig,
+) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+    let (repo, session_id, branch, start_point) =
+        (repo.to_string(), session_id.to_string(), branch.to_string(), start_point.to_string());
+    let config = config.clone();
+    tokio::task::spawn_blocking(ninox_core::test_isolation::propagate(move || {
+        let root = std::path::Path::new(&repo);
+        ninox_core::pool::landing::free_branch(root, &branch)?;
+        let target = root.join(".claude").join("worktrees").join(&session_id);
+        create_worktree_at_from(root, &target, &branch, Some(&start_point), inbox_enabled, &config)
+    }))
+    .await
+    .context("pool worktree creation task panicked")?
+}
+
 /// Make sure a session's recorded `workspace_path` exists before a Resume
 /// or Re-file respawn. Worker worktrees are torn down on completion
 /// (`events::remove_worktree_and_artifacts`) and by users pruning
@@ -694,6 +716,19 @@ pub fn create_worktree_at(
     inbox_enabled: bool,
     config: &ninox_core::config::AppConfig,
 ) -> anyhow::Result<String> {
+    create_worktree_at_from(repo_root, target, branch, None, inbox_enabled, config)
+}
+
+/// [`create_worktree_at`], cutting a new `branch` from `start_point` rather
+/// than the repo's HEAD. An existing branch is checked out as it is.
+pub fn create_worktree_at_from(
+    repo_root: &std::path::Path,
+    target: &std::path::Path,
+    branch: &str,
+    start_point: Option<&str>,
+    inbox_enabled: bool,
+    config: &ninox_core::config::AppConfig,
+) -> anyhow::Result<String> {
     use anyhow::Context as _;
     use std::process::Command;
 
@@ -712,10 +747,12 @@ pub fn create_worktree_at(
         .output();
 
     // Attempt 1: create a fresh branch named after `branch`.
-    let out = Command::new("git")
-        .args(["-C", &repo_str, "worktree", "add", &target_str, "-b", branch])
-        .output()
-        .context("git worktree add")?;
+    let mut add = Command::new("git");
+    add.args(["-C", &repo_str, "worktree", "add", &target_str, "-b", branch]);
+    if let Some(start) = start_point {
+        add.arg(start);
+    }
+    let out = add.output().context("git worktree add")?;
 
     if out.status.success() {
         ensure_statusline_settings(target, inbox_enabled, config);

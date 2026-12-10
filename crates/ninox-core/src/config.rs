@@ -393,6 +393,45 @@ impl Default for PrWatchConfig {
     }
 }
 
+/// `[pool]`: the pull-based work pool (see `crate::pool`). Off by default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PoolConfig {
+    pub enabled: bool,
+    pub lease_ttl_secs: u64,
+    /// A live holder with no activity for this long is marked stalled
+    /// (never auto-released).
+    pub stall_window_secs: u64,
+    pub max_split_depth: u32,
+    pub max_split_children: u32,
+    pub max_tree_tasks: u32,
+    pub max_attempts: u32,
+    pub default_queue_cap: u32,
+    pub integration_branch: String,
+}
+
+impl Default for PoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            lease_ttl_secs: 120,
+            stall_window_secs: 20 * 60,
+            max_split_depth: 2,
+            max_split_children: 5,
+            max_tree_tasks: 12,
+            max_attempts: 3,
+            default_queue_cap: 3,
+            integration_branch: "ninox/pool-integration".into(),
+        }
+    }
+}
+
+impl PoolConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// `[spawn]`: folders the spawn dialogs offer. Edit through the helpers in
 /// `crate::spawn_workspaces`, which keep entries validated and unique.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1377,6 +1416,9 @@ pub struct AppConfig {
     /// `PrWatchConfig`.
     #[serde(default)]
     pub pr_watch: PrWatchConfig,
+    /// Opt-in pull-based work pool — see `PoolConfig`.
+    #[serde(default, skip_serializing_if = "PoolConfig::is_default")]
+    pub pool: PoolConfig,
     /// Desktop view choice — see `GuiConfig`.
     #[serde(default, skip_serializing_if = "GuiConfig::is_default")]
     pub gui: GuiConfig,
@@ -1500,6 +1542,7 @@ impl Default for AppConfig {
             messaging:        None,
             inbox_messaging:  InboxMessagingConfig::default(),
             pr_watch:         PrWatchConfig::default(),
+            pool:             PoolConfig::default(),
             gui:              GuiConfig::default(),
             spawn:            SpawnConfig::default(),
             orchestrator_reset: OrchestratorResetConfig::default(),
@@ -2360,6 +2403,22 @@ mod tests {
             let on_disk: AppConfig = toml::from_str(&fs::read_to_string(&real).unwrap()).unwrap();
             assert_eq!(on_disk.port, 4242, "the edit must land in the symlink's real target");
         }
+    }
+
+    #[test]
+    fn pool_defaults_off_and_round_trips() {
+        let c = AppConfig::default();
+        assert!(!c.pool.enabled);
+        let text = toml::to_string(&c).unwrap();
+        assert!(!text.contains("[pool]"), "default pool config is not serialised");
+        let mut c2 = AppConfig::default();
+        c2.pool.enabled = true;
+        c2.pool.max_split_depth = 1;
+        let text = toml::to_string(&c2).unwrap();
+        let back: AppConfig = toml::from_str(&text).unwrap();
+        assert!(back.pool.enabled);
+        assert_eq!(back.pool.max_split_depth, 1);
+        assert_eq!(back.pool.lease_ttl_secs, 120);
     }
 
     #[test]

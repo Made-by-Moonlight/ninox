@@ -26,6 +26,8 @@ semver       = { workspace = true }
 chrono       = "0.4"
 alacritty_terminal = "0.26"
 futures-util = { workspace = true }
+async-trait  = { workspace = true }
+uuid         = { version = "1", features = ["v4"] }
 
 [features]
 # Exposes `cli::test_fixtures` to other crates' test builds, which compile
@@ -40,3 +42,4 @@ ninox-core  = { path = "../ninox-core", version = "1.1.1", features = ["test-iso
 tempfile    = "3.27.0"
 async-trait = { workspace = true }
 rusqlite    = { workspace = true }
+axum        = { workspace = true }

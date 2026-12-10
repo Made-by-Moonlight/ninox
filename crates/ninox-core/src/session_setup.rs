@@ -129,7 +129,9 @@ pub async fn worker_context(store: &Store, config: &AppConfig, session_id: &str)
     let orchestrator = session.orchestrator_id.as_deref()?;
     let mut out = String::new();
     out.push_str(worker_footer(session_id, orchestrator, config.pr_watch.enabled).trim_start());
-    out.push_str(&crate::lifecycle::reactions::format_definition_of_done(&session.success_criteria));
+    if !crate::pool::is_pool_session_id(session_id) {
+        out.push_str(&crate::lifecycle::reactions::format_definition_of_done(&session.success_criteria));
+    }
     out.push_str(&identity_note(store, config, session_id, None).await);
     match crate::grants::worker_trust_paragraph(store, session_id) {
         Ok(paragraph) => {
@@ -207,6 +209,9 @@ pub fn orchestrator_footer(id: &str, spawner: Option<&str>) -> String {
 /// `AppConfig.pr_watch.enabled`) it also tells the worker to register PR
 /// watches instead of polling `gh`.
 pub fn worker_footer(id: &str, orch_id: &str, pr_watch_enabled: bool) -> String {
+    if crate::pool::is_pool_session_id(id) {
+        return pool_footer(id, orch_id);
+    }
     let mut footer = format!(
         "\n\n---\n\
          Ninox session `{id}` · orchestrator `{orch_id}`\n\n\
@@ -247,6 +252,39 @@ pub fn worker_footer(id: &str, orch_id: &str, pr_watch_enabled: bool) -> String 
     footer
 }
 
+/// The footer of a work-pool session: one task on its own branch, finished
+/// with `ninox task ...` instead of a pull request.
+fn pool_footer(id: &str, orch_id: &str) -> String {
+    let role = if crate::pool::is_evaluator_session_id(id) {
+        "**Goal:** you are the Evaluator for one task. Read its acceptance criteria and the diff of its branch \
+         against the integration branch, check each criterion, then run exactly one of:\n\
+         ```bash\n\
+         ninox task verdict --pass --note \"<what you verified>\"\n\
+         ninox task verdict --fail --note \"<which criteria are unmet and why>\"\n\
+         ```\n\
+         Do not edit code. Your session ends when you give the verdict."
+    } else {
+        "**Goal:** complete your pool task on its own branch, commit, and hand it over. No pull request, never push.\n\n\
+         **Finish:** commit everything on this branch, then run `ninox task done --summary \"<what you did>\"` \
+         (`ninox complete` does the same here). Your session ends and an Evaluator checks the result.\n\
+         **Too big for one session?** Before committing anything, split it: \
+         `ninox task split --child \"title | context | criterion; criterion | 0,1\"` (repeat --child; the last field lists \
+         the earlier children a child waits for). Your session ends and your task lands last, after its children.\n\
+         **Stuck?** `ninox task block --reason \"...\"`. To hand the task back: `ninox task release --note \"...\"`."
+    };
+    format!(
+        "\n\n---\n\
+         Ninox session `{id}` · pool orchestrator `{orch_id}`\n\n\
+         {role}\n\n\
+         **Scope:** one task, one fresh session. If you discover additional work outside this task, do not do it — \
+         hand it over with `ninox request-work \"<description>\"`. Message the orchestrator only for exceptions \
+         (`ninox send {orch_id} \"...\"`): coordination happens through task state.\n\n\
+         Keep your task list current (TodoWrite, or TaskCreate/TaskUpdate): Ninox mirrors it, and it is what the user \
+         sees you doing.\n\n\
+         Run `ninox capabilities --worker` to list what ninox can currently do."
+    )
+}
+
 /// The `SessionStart` JSON a hook prints for `context`.
 pub fn hook_output(context: &str) -> serde_json::Value {
     serde_json::json!({
@@ -259,6 +297,17 @@ pub fn hook_output(context: &str) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pool_sessions_get_the_task_footer_not_the_pull_request_one() {
+        let w = worker_footer("pool-t-1a2b3c4d-a0-ff00", "orch", true);
+        assert!(w.contains("ninox task done") && w.contains("No pull request, never push"));
+        assert!(!w.contains("open a pull request") && !w.contains("ninox open --pr"));
+        let e = worker_footer("pool-t-1a2b3c4d-eval-a0-ff00", "orch", true);
+        assert!(e.contains("ninox task verdict --pass") && !e.contains("ninox task done"));
+        let normal = worker_footer("worker-1", "orch", false);
+        assert!(normal.contains("open a pull request"));
+    }
+
     use super::*;
     use crate::types::{Orchestrator, Session, SessionStatus};
 
