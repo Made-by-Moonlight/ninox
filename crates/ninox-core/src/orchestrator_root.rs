@@ -496,6 +496,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.remote_machines.enabled = true;
         config.role_rehydration.enabled = true;
+        config.pool.enabled = true;
         setup_orchestrator_root(&root, &config, "/path/to/ninox", "/cfg.toml").await.unwrap();
 
         let agents_md = std::fs::read_to_string(root.join("AGENTS.md")).unwrap();
@@ -697,6 +698,7 @@ mod tests {
         let root = tempdir().unwrap().keep();
         let mut config = AppConfig::default();
         config.role_rehydration.enabled = true;
+        config.pool.enabled = true;
         config.pr_watch.enabled = true;
         setup_orchestrator_root(&root, &config, "ninox", "/cfg.toml").await.unwrap();
 
@@ -726,6 +728,7 @@ mod tests {
         let root = tempdir().unwrap().keep();
         let mut config = AppConfig::default();
         config.role_rehydration.enabled = true;
+        config.pool.enabled = true;
         setup_orchestrator_root(&root, &config, "ninox", "/cfg.toml").await.unwrap();
 
         let settings: serde_json::Value = serde_json::from_str(

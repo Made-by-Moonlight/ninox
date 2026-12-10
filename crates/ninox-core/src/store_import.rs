@@ -48,6 +48,8 @@ pub const NOT_IMPORTED_TABLES: &[(&str, &str)] = &[
     ("notifications",            "transient alerts of the old install, not worth carrying over"),
     ("workspace_disk_cache",     "measurements of the source's worktrees, re-measured by the next disk tick"),
     ("idle_prompts",             "the source's orchestrator prompt log; its cooldown names the source's sessions"),
+    ("pool_tasks",              "the work pool is new; a trial database has no pool tasks to bring over"),
+    ("pool_orchestrators",      "the work pool is new; a trial database has no pool orchestrators to bring over"),
     ("session_tasks",           "a resumed session's own hooks re-mirror its task list on the next task-list call"),
     ("orchestrator_resets",      "auto reset-from-plan bookkeeping for the source's conversations; re-arms on its own"),
     ("reset_flow_markers",       "in-flight reset flows of the source; none survive a move"),

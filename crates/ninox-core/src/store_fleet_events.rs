@@ -23,10 +23,12 @@ pub enum FleetEventKind {
     Unblocked,
     Spawned,
     Killed,
+    TaskTransition,
+    TaskStalled,
 }
 
 impl FleetEventKind {
-    pub const ALL: [FleetEventKind; 11] = [
+    pub const ALL: [FleetEventKind; 13] = [
         Self::StepDone,
         Self::PrMerged,
         Self::PrCiFailed,
@@ -38,6 +40,8 @@ impl FleetEventKind {
         Self::Unblocked,
         Self::Spawned,
         Self::Killed,
+        Self::TaskTransition,
+        Self::TaskStalled,
     ];
 
     /// Kinds that overwrite one another as a session's last known state, so an
@@ -66,6 +70,8 @@ impl FleetEventKind {
             Self::Unblocked => "unblocked",
             Self::Spawned => "spawned",
             Self::Killed => "killed",
+            Self::TaskTransition => "task_transition",
+            Self::TaskStalled => "task_stalled",
         }
     }
 

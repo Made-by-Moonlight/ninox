@@ -278,6 +278,7 @@ pub struct Poller {
     fleet_restorer:   Option<FleetRestorer>,
     queue_launcher:   Option<crate::session_limits::QueueLauncher>,
     plan_advancer:    Option<crate::ghost_plan::PlanAdvancer>,
+    pool_driver:      Option<crate::pool::PoolDriver>,
     /// When `free_slots_held_by_dead_panes` first saw each session's pane
     /// gone; it acts only on a sighting that has lasted.
     dead_pane_seen:   Arc<std::sync::Mutex<HashMap<String, i64>>>,
@@ -442,6 +443,7 @@ impl Poller {
             fleet_restorer:   None,
             queue_launcher:   None,
             plan_advancer:    None,
+            pool_driver:      None,
             dead_pane_seen:   Arc::new(std::sync::Mutex::new(HashMap::new())),
             unreconciled:     Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             held_elsewhere:   Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -602,6 +604,20 @@ impl Poller {
     pub fn with_plan_advancer(mut self, advancer: crate::ghost_plan::PlanAdvancer) -> Self {
         self.plan_advancer = Some(advancer);
         self
+    }
+
+    /// Inject the work-pool driver (the UI layer's spawn code). Without one
+    /// the pool never moves; with one it still does nothing unless `[pool]
+    /// enabled` is set.
+    pub fn with_pool_driver(mut self, driver: crate::pool::PoolDriver) -> Self {
+        self.pool_driver = Some(driver);
+        self
+    }
+
+    async fn drive_pool(&self) {
+        if let Some(driver) = &self.pool_driver {
+            driver(now_millis()).await;
+        }
     }
 
     async fn advance_ghost_plans(&self) {
@@ -874,6 +890,7 @@ impl Poller {
                     self.emit_held_messages_if_changed();
                     self.check_message_stalls(&config.message_stalls).await;
                     self.advance_ghost_plans().await;
+                    self.drive_pool().await;
                 }
                 _ = usage_interval.tick()  => self.poll_usage().await,
                 _ = orphan_sweep_interval.tick() => {

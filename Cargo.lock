@@ -4414,6 +4414,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
  "clap",
  "dirs 5.0.1",
@@ -4433,6 +4434,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

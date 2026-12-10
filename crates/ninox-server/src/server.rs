@@ -3,6 +3,7 @@ use crate::routes::{
     events::events_router,
     fleet_events::fleet_events_router,
     orchestrators::orchestrators_router,
+    pool::pool_router,
     sessions::sessions_router,
     swarm::swarm_router,
     terminal::terminal_router,
@@ -35,6 +36,7 @@ pub async fn start(
         .nest("/api/v1/events", events_router(engine.clone()))
         .nest("/api/v1/fleet-events", fleet_events_router(engine.clone()))
         .nest("/api/v1/swarm", swarm_router(engine.clone()))
+        .nest("/api/v1/pool", pool_router(engine.clone()))
         .nest("/api/brain", brain_router(brain, embedder, sync))
         .merge(info_router(info, engine.store.clone()))
         .layer(CorsLayer::permissive());
