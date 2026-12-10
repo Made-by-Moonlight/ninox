@@ -181,12 +181,12 @@ mod tests {
     #[test]
     fn pr_value_names_the_pr_and_its_state() {
         let pr = ninox_core::session_prs::SessionPr {
-            repo: "o/bellhop".into(), number: 1473, url: "u".into(), title: String::new(),
+            repo: "o/widgets".into(), number: 1473, url: "u".into(), title: String::new(),
             state: ninox_core::session_prs::PrState::Merged, draft: false,
             ci: ninox_core::pr_events::CiVerdict::None, passing: 0, failing: 0, pending: 0,
             changes_requested: false, approved: false, tracked: false,
         };
-        assert_eq!(pr_value(&pr), "bellhop#1473 · merged");
+        assert_eq!(pr_value(&pr), "widgets#1473 · merged");
     }
 
     #[test]

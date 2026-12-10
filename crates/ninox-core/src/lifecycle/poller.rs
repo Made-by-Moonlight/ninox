@@ -9,7 +9,10 @@ use crate::{
         brain_harvest::{self, ClaudeHarvestRunner, HarvestRunner},
         enrichment::EnrichmentCache,
         probe::{is_pid_alive, ProcessListing},
-        remote_health::{self, MachineHealthProbe, SshMachineHealthProbe, MAX_BACKOFF_SECS},
+        remote_health::{
+            self, MachineHealthProbe, MachineRepairProbe, RepairOutcome, SshMachineHealthProbe,
+            MAX_BACKOFF_SECS, RECONCILE_INTERVAL_SECS,
+        },
         update_check::{self, GenericPackageUpdateSource, UpdateSource},
         usage,
     },
@@ -297,6 +300,10 @@ pub struct Poller {
     /// same external-writer detection as `context_cache`, but for the
     /// `ninox worker-status` subcommand. See `poll_activity_updates`.
     activity_cache:   Arc<std::sync::Mutex<HashMap<String, ActivitySnapshot>>>,
+    /// `updated_at` of each session's task list as last seen, so
+    /// `poll_session_tasks` emits only when a list changes. `None` until the
+    /// first tick takes its baseline.
+    task_cache:       Arc<std::sync::Mutex<Option<HashMap<String, i64>>>>,
     /// Last-fetched `(repo, head_ref, base_ref)` per session with an open
     /// PR, fed by both GitHub polling paths and consumed by
     /// `reconcile_stacked_deps` to derive stacked dependency edges.
@@ -383,7 +390,37 @@ pub struct Poller {
     /// `enrichment_cache`'s `github_lookup_failed_notified`), just keyed per
     /// machine instead of per rate-limit-window / per-session.
     remote_machine_health: Arc<std::sync::Mutex<HashMap<String, MachineHealthState>>>,
+    /// Restarts a connected remote's engine and flags installs it needs;
+    /// tests inject a fake.
+    repair_probe: Arc<dyn MachineRepairProbe>,
+    /// Per-machine reconcile schedule and the last "needs repair" reason.
+    remote_repair: Arc<std::sync::Mutex<HashMap<String, RepairState>>>,
     disk_janitor: Arc<crate::workspace::DiskJanitor>,
+}
+
+#[cfg(not(test))]
+fn default_repair_probe() -> Arc<dyn MachineRepairProbe> {
+    Arc::new(remote_health::SshMachineRepairProbe)
+}
+
+/// Tests that don't inject their own probe never shell out to `ssh`.
+#[cfg(test)]
+fn default_repair_probe() -> Arc<dyn MachineRepairProbe> {
+    struct Healthy;
+    #[async_trait::async_trait]
+    impl MachineRepairProbe for Healthy {
+        async fn reconcile(&self, _: &MachineProfile) -> anyhow::Result<RepairOutcome> {
+            Ok(RepairOutcome::Healthy)
+        }
+    }
+    Arc::new(Healthy)
+}
+
+/// See `Poller::remote_repair`.
+#[derive(Debug, Clone, Default)]
+struct RepairState {
+    next_check_at: i64,
+    needs_repair: Option<String>,
 }
 
 /// See `Poller::remote_machine_health`.
@@ -412,6 +449,7 @@ impl Poller {
             enrichment_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             context_cache:    Arc::new(std::sync::Mutex::new(HashMap::new())),
             activity_cache:   Arc::new(std::sync::Mutex::new(HashMap::new())),
+            task_cache:       Arc::new(std::sync::Mutex::new(None)),
             pr_refs_cache:    Arc::new(std::sync::Mutex::new(HashMap::new())),
             attribution_checked: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             attribution_warned:  Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
@@ -434,6 +472,8 @@ impl Poller {
             last_held: Arc::new(std::sync::Mutex::new(None)),
             health_probe: Arc::new(SshMachineHealthProbe),
             remote_machine_health: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            repair_probe: default_repair_probe(),
+            remote_repair: Arc::new(std::sync::Mutex::new(HashMap::new())),
             disk_janitor: Arc::new(crate::workspace::DiskJanitor::default()),
         }
     }
@@ -448,6 +488,13 @@ impl Poller {
     /// seam `poll_remote_machine_health`'s tests use instead of a real `ssh`.
     pub fn with_machine_health_probe(mut self, probe: Arc<dyn MachineHealthProbe>) -> Self {
         self.health_probe = probe;
+        self
+    }
+
+    /// Overrides the remote reconcile probe — the seam its tests use
+    /// instead of a real `ssh`.
+    pub fn with_machine_repair_probe(mut self, probe: Arc<dyn MachineRepairProbe>) -> Self {
+        self.repair_probe = probe;
         self
     }
 
@@ -817,8 +864,10 @@ impl Poller {
                     let snapshot = self.engine.store.list_sessions().unwrap_or_default();
                     self.poll_context_updates(&snapshot).await;
                     self.poll_activity_updates(&snapshot).await;
+                    self.poll_session_tasks(&snapshot).await;
                     self.poll_message_counts().await;
                     self.sweep_retired_sessions(&config.session_retention).await;
+                    self.sweep_grants();
                     self.reap_self_completed_sessions(&snapshot).await;
                     self.drain_session_queue().await;
                     self.retry_unreachable_messages().await;
@@ -1176,24 +1225,68 @@ impl Poller {
         }
         while let Some(outcome) = set.join_next().await {
             match outcome {
-                Ok((profile, Ok(()))) => self.note_machine_reachable(&profile),
+                Ok((profile, Ok(()))) => {
+                    let health = self.reconcile_machine(&profile).await;
+                    self.note_machine_reachable(&profile, health);
+                }
                 Ok((profile, Err(e))) => self.note_machine_unreachable(&profile, &e),
                 Err(join_err) => tracing::warn!("remote health probe task panicked: {join_err}"),
             }
         }
     }
 
+    /// On a connected machine: at most once a minute, restart a dead engine
+    /// via the recorded service, or flag [`MachineHealth::NeedsRepair`] when
+    /// the fix needs an install. Returns the health to persist, so a flagged
+    /// machine stays flagged on the ticks in between until a later pass
+    /// finds it healthy.
+    async fn reconcile_machine(&self, profile: &MachineProfile) -> MachineHealth {
+        let now = now_millis();
+        let due = {
+            let repair = self.remote_repair.lock().unwrap_or_else(|e| e.into_inner());
+            repair.get(&profile.id).is_none_or(|s| now >= s.next_check_at)
+        };
+        if due {
+            let outcome = self.repair_probe.reconcile(profile).await;
+            let mut repair = self.remote_repair.lock().unwrap_or_else(|e| e.into_inner());
+            let state = repair.entry(profile.id.clone()).or_default();
+            state.next_check_at = now + RECONCILE_INTERVAL_SECS * 1000;
+            match outcome {
+                Ok(RepairOutcome::Healthy) => state.needs_repair = None,
+                Ok(RepairOutcome::Restarted) => {
+                    state.needs_repair = None;
+                    tracing::info!("restarted the engine on machine '{}' ({})", profile.label, profile.id);
+                }
+                Ok(RepairOutcome::NeedsRepair(why)) => state.needs_repair = Some(why),
+                Err(e) => tracing::warn!("reconcile of machine '{}' ({}) failed: {e:#}", profile.label, profile.id),
+            }
+        }
+        let reason = self
+            .remote_repair
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&profile.id)
+            .and_then(|s| s.needs_repair.clone());
+        match reason {
+            Some(why) => {
+                tracing::warn!("machine '{}' needs repair: {why} (run `ninox remote repair {}`)", profile.label, profile.id);
+                MachineHealth::NeedsRepair
+            }
+            None => MachineHealth::Connected,
+        }
+    }
+
     /// Reset a profile's backoff state on a successful probe, notifying only
     /// if it was previously flagged unreachable (dedup, same shape as
     /// `clear_github_lookup_failed`'s pairing with `notify_github_lookup_failed`).
-    fn note_machine_reachable(&self, profile: &MachineProfile) {
+    fn note_machine_reachable(&self, profile: &MachineProfile, health: MachineHealth) {
         let was_unreachable = {
             let mut health = self.remote_machine_health.lock().unwrap_or_else(|e| e.into_inner());
             health
                 .insert(profile.id.clone(), MachineHealthState::default())
                 .is_some_and(|s| s.unreachable_notified)
         };
-        if let Err(err) = self.engine.store.set_machine_health(&profile.id, MachineHealth::Connected) {
+        if let Err(err) = self.engine.store.set_machine_health(&profile.id, health) {
             tracing::warn!("failed to persist machine_health for {}: {err:#}", profile.id);
         }
         if !was_unreachable {
@@ -1314,8 +1407,7 @@ impl Poller {
     /// Per enabled, connected `MachineProfile`, polls that machine's own
     /// `ninox-server` `/api/v1/sessions` over the SSH tunnel and
     /// read→apply→writes the returned rows into the local store, tagged
-    /// with `machine_id` — see
-    /// `docs/superpowers/specs/2026-10-05-remote-sessions-design.md` §4.
+    /// with `machine_id`.
     /// This is what resolves `poll_pids`'s liveness-skip for remote sessions
     /// to a real signal instead of leaving it permanently unknown: a remote
     /// session's `status` already reflects its own machine's
@@ -1868,6 +1960,31 @@ impl Poller {
         }
         for session in changed {
             self.engine.emit(Event::SessionUpdated(session, SessionFields::ACTIVITY));
+        }
+    }
+
+    /// Emit `SessionTasks` for every session whose task list changed since
+    /// the last tick. Lists are written by the `hook-tasks` hook in a
+    /// separate short-lived process, so this is where the daemon sees them.
+    /// The first tick only takes a baseline; the API serves current state.
+    async fn poll_session_tasks(&self, sessions: &[Session]) {
+        let Ok(all) = self.engine.store.all_session_tasks() else { return };
+        let mut changed = Vec::new();
+        {
+            let mut cache = self.task_cache.lock().unwrap();
+            let seen: HashMap<String, i64> = all.iter().map(|(id, t)| (id.clone(), t.updated_at)).collect();
+            let Some(prev) = cache.replace(seen) else { return };
+            for (id, tasks) in &all {
+                if prev.get(id) != Some(&tasks.updated_at) {
+                    changed.push((id.clone(), tasks.clone()));
+                }
+            }
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+        for (session_id, tasks) in changed {
+            let Some(session) = sessions.iter().find(|s| s.id == session_id) else { continue };
+            let status_line = crate::status_line::session_status_line(session, Some(&tasks), now);
+            self.engine.emit(Event::SessionTasks { session_id, tasks, status_line });
         }
     }
 
@@ -2798,7 +2915,18 @@ impl Poller {
             // first sweep is news; on a newly watched PR it is history.
             let report_since = sub.own.then_some(now - OWN_PR_BASELINE_GRACE_MS);
             let events = crate::pr_events::detect_since(&mut cursor, snap, now, stuck_after_ms, report_since);
-            if let Err(e) = self.engine.store.save_pr_event_cursor(key, &cursor, now) {
+            // One transaction: the cursor advances only together with the
+            // fleet events it covers, so a failed write re-detects the same
+            // transition next sweep without losing or doubling its log.
+            let rows = if sub.own {
+                crate::fleet_events::pr_event_rows(&self.engine.store, &key.subscriber, key.number, &events, now)
+            } else {
+                Ok(Vec::new())
+            };
+            let saved = rows.and_then(|rows| {
+                self.engine.store.save_pr_event_cursor_with_fleet_events(key, &cursor, now, &rows)
+            });
+            if let Err(e) = saved {
                 tracing::warn!("save pr event cursor {key:?}: {e}");
                 continue;
             }
@@ -2825,6 +2953,7 @@ impl Poller {
             tracing::warn!("prune pr event cursors: {e}");
         }
         let _ = self.engine.store.prune_pr_status_cache(now - PR_STATUS_CACHE_TTL_MS);
+        let _ = self.engine.store.prune_fleet_events(now);
     }
 
     /// True when `reap_on_merge` is active and the worker's criteria are
@@ -3456,7 +3585,10 @@ impl Poller {
         // to hand validation to and no reason to preserve its worktree, so
         // those get the same cleanup + plain done-reaction as the auto-reap
         // path regardless of the toggle.
-        let keep_alive = !destructive_ok || (!auto_reap && !session.status.is_terminal());
+        // An archived worker keeps its worktree: merged_at stays accurate,
+        // nothing is torn down.
+        let archived = self.engine.store.is_archived_session(&session.id).unwrap_or(false);
+        let keep_alive = !destructive_ok || archived || (!auto_reap && !session.status.is_terminal());
         if !keep_alive {
             // Cleanup runs before any notice: a failure releases the claim
             // and sends nothing, so the next tick retries without spamming,
@@ -3635,6 +3767,22 @@ impl Poller {
     ///
     /// A row whose worktree cleanup kept (dirty, unpushed, stashed) stays,
     /// and is retried on each pass until the worktree is safe to remove.
+    /// Ends grants that no longer count (expired, unconfirmed past the
+    /// window, worker or orchestrator finished or reparented). Only narrows.
+    fn sweep_grants(&self) {
+        match crate::grants::sweep_grants(&self.engine.store, crate::prompt_anchor::now_secs()) {
+            Ok(report) if !report.expired.is_empty() => {
+                tracing::info!(grants = ?report.expired, "ended grants that no longer count");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if !crate::store::is_schema_missing(&e) {
+                    tracing::warn!(error = %e, "grant sweep failed");
+                }
+            }
+        }
+    }
+
     async fn sweep_retired_sessions(&self, retention: &SessionRetentionConfig) {
         let Ok(sessions) = self.engine.store.list_sessions() else { return };
         let Ok(orchestrators) = self.engine.store.list_orchestrators() else { return };
@@ -3642,6 +3790,7 @@ impl Poller {
             orchestrators.iter().map(|o| o.id.as_str()).collect();
 
         let fleet = self.engine.store.fleet_records().unwrap_or_default();
+        let unarchived = self.engine.store.unarchived_floors().unwrap_or_default();
 
         let now = now_millis();
         let retention_ms = retention.retention_millis();
@@ -3653,6 +3802,10 @@ impl Poller {
             if !matches!(session.status, SessionStatus::Done | SessionStatus::Terminated) {
                 continue;
             }
+            // Archiving keeps rows and worktrees until the fleet is revived or deleted.
+            if self.engine.store.is_archived_session(&session.id).unwrap_or(false) {
+                continue;
+            }
             // A restore candidate the user hasn't restored yet (manual
             // policy, or a declined prompt) keeps its row and worktree.
             // Merged ones don't need restoring.
@@ -3661,9 +3814,13 @@ impl Poller {
             if pending_restore && session.merged_at.is_none() {
                 continue;
             }
-            let expired = match session.terminal_at {
-                Some(t) => now.saturating_sub(t) >= retention_ms,
-                None    => true,
+            // Retention runs from the later of when it finished and when its
+            // fleet was last unarchived.
+            let floor = unarchived.get(&session.id).copied();
+            let expired = match (session.terminal_at, floor) {
+                (Some(t), f) => now.saturating_sub(t.max(f.unwrap_or(t))) >= retention_ms,
+                (None, Some(f)) => now.saturating_sub(f) >= retention_ms,
+                (None, None) => true,
             };
             if !expired {
                 continue;
@@ -4648,6 +4805,7 @@ mod tests {
                     ssh_target: "nonexistent.invalid".into(),
                     remote_session: "default".into(),
                     enabled: false,
+            bootstrap: Default::default(),
                 }],
             };
         })
@@ -4675,6 +4833,7 @@ mod tests {
                     ssh_target: "nonexistent.invalid".into(),
                     remote_session: "default".into(),
                     enabled: true,
+            bootstrap: Default::default(),
                 }],
             };
         })
@@ -4832,6 +4991,41 @@ mod tests {
         }
 
         poller.poll_activity_updates(&poller.engine.store.list_sessions().unwrap()).await;
+        assert!(drain_events(&mut rx).is_empty(), "steady state must not re-emit");
+    }
+
+    #[tokio::test]
+    async fn poll_session_tasks_emits_only_when_a_list_changes() {
+        use crate::session_tasks::{TaskItem, TaskList, TaskStatus};
+        use crate::store::Store;
+
+        let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
+        store.upsert_session(&test_session("s1", "/ws1")).unwrap();
+        store.upsert_session(&test_session("s2", "/ws2")).unwrap();
+        let list = |status, at| TaskList::from_items(vec![TaskItem { id: None, text: "t".into(), status }], at);
+        store.update_session_tasks("s2", |_| Some(list(TaskStatus::Pending, 1))).unwrap();
+        let engine = Engine::new(store.clone());
+        let mut rx = engine.subscribe();
+        let poller = Poller::new(engine);
+        let snapshot = || poller.engine.store.list_sessions().unwrap();
+
+        poller.poll_session_tasks(&snapshot()).await;
+        assert!(drain_events(&mut rx).is_empty(), "baseline seeding must not emit");
+
+        store.update_session_tasks("s1", |_| Some(list(TaskStatus::InProgress, 2))).unwrap();
+        poller.poll_session_tasks(&snapshot()).await;
+        let events = drain_events(&mut rx);
+        assert_eq!(events.len(), 1, "only the changed session should emit");
+        match &events[0] {
+            Event::SessionTasks { session_id, tasks, status_line } => {
+                assert_eq!(session_id, "s1");
+                assert_eq!(tasks.in_progress.as_deref(), Some("t"));
+                assert_eq!(status_line.text, "step 1/1 · t");
+            }
+            other => panic!("expected SessionTasks, got {other:?}"),
+        }
+
+        poller.poll_session_tasks(&snapshot()).await;
         assert!(drain_events(&mut rx).is_empty(), "steady state must not re-emit");
     }
 
@@ -6412,7 +6606,7 @@ done
         assert_eq!(failures(&events), 1, "must notify again after recovering and failing anew");
     }
 
-    // ── Comment capture (MLOPS-2455) ─────────────────────────────────────────
+    // ── Comment capture ─────────────────────────────────────────
     //
     // `get_review_threads`'s only prior consumer was the CHANGES_REQUESTED
     // reaction/notification path, so a plain "Comment" review, an inline
@@ -8144,6 +8338,16 @@ done
             pr_events_for(&drain_events(&mut rx), "w1"),
             vec![vec![crate::pr_events::PrEventKind::CiFailed]],
         );
+
+        let logged: Vec<_> = store.query_fleet_events(&Default::default()).unwrap().into_iter()
+            .filter(|e| e.kind != crate::store::FleetEventKind::Spawned)
+            .collect();
+        assert_eq!(
+            logged.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [crate::store::FleetEventKind::PrCiFailed, crate::store::FleetEventKind::PrChecksPassing],
+            "one fleet event per delivered transition, none for re-reads or the restart",
+        );
+        assert!(logged.iter().all(|e| e.session_id == "w1" && e.orchestrator_id.as_deref() == Some("orch") && e.reference == "7"));
     }
 
     #[tokio::test]
@@ -8179,6 +8383,10 @@ done
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0][0].kind, crate::pr_events::PrEventKind::ReviewComment);
         assert!(delivered[0][0].detail.contains("cursor at src/a.rs:12"), "{:?}", delivered[0][0]);
+        assert!(
+            store.query_fleet_events(&Default::default()).unwrap().iter().all(|e| e.session_id != "sess-a" || e.kind == crate::store::FleetEventKind::Spawned),
+            "a watch is not ownership: only the PR's own session logs fleet events",
+        );
     }
 
     #[tokio::test]
@@ -8557,6 +8765,51 @@ enabled = true
             .collect()
     }
 
+    struct FakeRepairProbe {
+        outcomes: std::sync::Mutex<Vec<RepairOutcome>>,
+        calls: std::sync::Mutex<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl MachineRepairProbe for FakeRepairProbe {
+        async fn reconcile(&self, _: &MachineProfile) -> anyhow::Result<RepairOutcome> {
+            *self.calls.lock().unwrap() += 1;
+            let mut o = self.outcomes.lock().unwrap();
+            Ok(if o.len() > 1 { o.remove(0) } else { o[0].clone() })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reachable_machine_needing_an_install_is_flagged_needs_repair_until_healthy() {
+        let config_dir = tempfile::tempdir().unwrap();
+        let config_path = config_dir.path().join("config.toml");
+        std::fs::write(&config_path, ONE_MACHINE_CONFIG).unwrap();
+        let _iso = crate::test_isolation::isolate_with_config(&config_path);
+
+        let repair = Arc::new(FakeRepairProbe {
+            outcomes: std::sync::Mutex::new(vec![
+                RepairOutcome::NeedsRepair("missing tmux".into()),
+                RepairOutcome::Healthy,
+            ]),
+            calls: std::sync::Mutex::new(0),
+        });
+        let poller = Poller::new(bare_engine())
+            .with_machine_health_probe(Arc::new(FakeMachineHealthProbe::new(true)))
+            .with_machine_repair_probe(repair.clone());
+
+        poller.poll_remote_machine_health().await;
+        assert_eq!(poller.engine.store.machine_health().unwrap().get("m1"), Some(&MachineHealth::NeedsRepair));
+
+        // Between reconcile passes the connected tick must not clear the flag or re-probe.
+        poller.poll_remote_machine_health().await;
+        assert_eq!(poller.engine.store.machine_health().unwrap().get("m1"), Some(&MachineHealth::NeedsRepair));
+        assert_eq!(*repair.calls.lock().unwrap(), 1);
+
+        poller.remote_repair.lock().unwrap().get_mut("m1").unwrap().next_check_at = 0;
+        poller.poll_remote_machine_health().await;
+        assert_eq!(poller.engine.store.machine_health().unwrap().get("m1"), Some(&MachineHealth::Connected));
+    }
+
     #[tokio::test]
     async fn poll_remote_machine_health_does_nothing_when_remote_machines_disabled() {
         let config_dir = tempfile::tempdir().unwrap();
@@ -8907,10 +9160,10 @@ enabled = true
 
         let brains = tempfile::tempdir().unwrap();
         let p = |n: &str| brains.path().join(n);
-        for n in ["local", "mlops", "notes", "archive"] {
+        for n in ["local", "team", "notes", "archive"] {
             std::fs::create_dir_all(p(n)).unwrap();
         }
-        crate::brain_rules::write_brain_rules(&p("mlops"), "MLOps knowledge only").unwrap();
+        crate::brain_rules::write_brain_rules(&p("team"), "Team knowledge only").unwrap();
         crate::brain_rules::write_brain_rules(&p("archive"), "ARCHIVE-RULES-MUST-NOT-APPEAR").unwrap();
 
         let config_dir = tempfile::tempdir().unwrap();
@@ -8922,7 +9175,7 @@ enabled = true
             name: name.into(), path: p(name), remote: None, endpoint: None, region: None, cache_ttl_secs: None,
             enabled: true, cadence: "manual".into(), access: access.into(), write_rules_override: over.map(str::to_string),
         };
-        cfg.brain.catalogues = vec![cat("mlops", "read_write", Some("only things I verified")), cat("notes", "read_write", None), cat("archive", "read_only", None)];
+        cfg.brain.catalogues = vec![cat("team", "read_write", Some("only things I verified")), cat("notes", "read_write", None), cat("archive", "read_only", None)];
         std::fs::write(&config_path, toml::to_string(&cfg).unwrap()).unwrap();
         let _iso = crate::test_isolation::isolate_with_config(&config_path);
 
@@ -8933,7 +9186,7 @@ enabled = true
 
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
         let mut session = test_session("s1", repo.to_str().unwrap());
-        session.brain_reads = [p("local"), p("mlops"), p("notes"), p("archive")].iter().map(|x| x.to_string_lossy().into_owned()).collect();
+        session.brain_reads = [p("local"), p("team"), p("notes"), p("archive")].iter().map(|x| x.to_string_lossy().into_owned()).collect();
         session.brain_write = Some(p("local").to_string_lossy().into_owned());
         store.upsert_session(&session).unwrap();
 
@@ -8942,11 +9195,11 @@ enabled = true
         poller.sync_sessions_metadata(sessions_dir.path()).await;
 
         let (prompt, scope) = next_harvest(&mut rx, "harvest should be attempted").await;
-        for want in ["brain `default` (your local brain", "no transcripts", "brain `mlops` (other brain", "MLOps knowledge only", "only things I verified", "source: harvest, harvest_session: s1"] {
+        for want in ["brain `default` (your local brain", "no transcripts", "brain `team` (other brain", "Team knowledge only", "only things I verified", "source: harvest, harvest_session: s1"] {
             assert!(prompt.contains(want), "missing {want:?} in:\n{prompt}");
         }
         assert!(!prompt.contains("ARCHIVE-RULES-MUST-NOT-APPEAR") && !prompt.contains("brain `archive`"), "a read-only brain is never a target");
-        assert_eq!(scope.reads, vec![p("local"), p("mlops"), p("notes"), p("archive")], "the harvest can still query read-only brains");
+        assert_eq!(scope.reads, vec![p("local"), p("team"), p("notes"), p("archive")], "the harvest can still query read-only brains");
         assert!(prompt.contains("brain `notes` (other brain with NO rules: never copy entries here)"), "a brain with no rules is never a target:\n{prompt}");
         assert_eq!(scope.session_id, "s1");
     }
@@ -9894,6 +10147,68 @@ enabled = true
         assert!(events.iter().any(|e| matches!(e, Event::SessionDone(id) if id == "expired")));
     }
 
+    /// Archiving keeps a stopped worker's row past the retention window.
+    #[tokio::test]
+    async fn sweep_retired_sessions_keeps_an_archived_workers_row() {
+        let _iso = crate::test_isolation::isolate();
+        use crate::store::Store;
+
+        let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
+        let retention = SessionRetentionConfig { done_retention_days: 2 };
+        store.upsert_orchestrator(&crate::types::Orchestrator { id: "orch".into(), name: "orch".into(), created_at: 1 }).unwrap();
+        for id in ["archived-w", "plain-w"] {
+            let mut w = test_session(id, "/ws");
+            w.orchestrator_id = Some(if id == "plain-w" { "other".into() } else { "orch".into() });
+            w.status = SessionStatus::Terminated;
+            w.terminal_at = Some(now_millis() - retention.retention_millis() - 1_000);
+            store.upsert_session(&w).unwrap();
+        }
+        store.archive_orchestrator("orch", 1).unwrap();
+
+        Poller::new(Engine::new(store.clone())).sweep_retired_sessions(&retention).await;
+
+        assert!(store.get_session("archived-w").unwrap().is_some(), "archived worker row survives the sweep");
+        assert!(store.get_session("plain-w").unwrap().is_none(), "an unarchived expired worker is still purged");
+    }
+
+    /// Reviving a months-old fleet must not let the next sweep purge its
+    /// workers: retention restarts from the unarchive time.
+    #[tokio::test]
+    async fn sweep_retired_sessions_measures_retention_from_the_unarchive_time() {
+        let _iso = crate::test_isolation::isolate();
+        use crate::store::Store;
+
+        let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
+        let retention = SessionRetentionConfig { done_retention_days: 2 };
+        let ms = retention.retention_millis();
+        let now = now_millis();
+        for o in ["fresh-o", "old-o"] {
+            store.upsert_orchestrator(&crate::types::Orchestrator { id: o.into(), name: o.into(), created_at: 1 }).unwrap();
+        }
+        for (id, orch) in [("fresh-w", "fresh-o"), ("old-w", "old-o")] {
+            let mut w = test_session(id, "/ws");
+            w.orchestrator_id = Some(orch.into());
+            w.status = SessionStatus::Terminated;
+            w.terminal_at = Some(now - ms * 10);
+            store.upsert_session(&w).unwrap();
+        }
+        let mut no_stamp = test_session("nostamp-w", "/ws");
+        no_stamp.orchestrator_id = Some("fresh-o".into());
+        no_stamp.status = SessionStatus::Terminated;
+        no_stamp.terminal_at = None;
+        store.upsert_session(&no_stamp).unwrap();
+        store.archive_orchestrator("fresh-o", now - ms * 9).unwrap();
+        store.archive_orchestrator("old-o", now - ms * 9).unwrap();
+        store.unarchive_orchestrator("fresh-o", now - 1_000).unwrap();
+        store.unarchive_orchestrator("old-o", now - ms - 1_000).unwrap();
+
+        Poller::new(Engine::new(store.clone())).sweep_retired_sessions(&retention).await;
+
+        assert!(store.get_session("fresh-w").unwrap().is_some(), "just unarchived: its workers survive");
+        assert!(store.get_session("nostamp-w").unwrap().is_some(), "a row with no terminal_at also waits out the window");
+        assert!(store.get_session("old-w").unwrap().is_none(), "unarchived longer ago than the window: expired as usual");
+    }
+
     /// One repo root deleted from disk between discovery and sweep (or just
     /// never a real git repo) must not stop the sweep from still reaching
     /// every other repo's orphans.
@@ -10473,7 +10788,7 @@ enabled = true
         assert!(!wt.exists());
     }
 
-    // ── PR repo/branch attribution (MLOPS-5417) ──────────────────────────
+    // ── PR repo/branch attribution ──────────────────────────
 
     fn merged_status(number: u64, head_ref: &str) -> crate::github::PrStatus {
         crate::github::PrStatus {
@@ -10500,12 +10815,12 @@ enabled = true
         std::fs::write(
             sessions_dir.path().join("s1.json"),
             serde_json::json!({
-                "agentReportedPrs": [{"number": "674", "url": "https://github.com/Org/Radisson/pull/674"}],
+                "agentReportedPrs": [{"number": "674", "url": "https://github.com/Org/Quartz/pull/674"}],
             }).to_string(),
         ).unwrap();
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
         let mut s = test_session("s1", "/ws");
-        s.repo = "Org/bellhop".into();
+        s.repo = "Org/widgets".into();
         store.upsert_session(&s).unwrap();
         let poller = Poller::new(Engine::new(store.clone()));
 
@@ -10513,10 +10828,10 @@ enabled = true
 
         let after = store.get_session("s1").unwrap().unwrap();
         assert_eq!(after.pr_number, Some(674));
-        assert_eq!(after.repo, "Org/Radisson");
+        assert_eq!(after.repo, "Org/Quartz");
     }
 
-    /// The incident: recorded PR (bellhop#674) is someone else's merged PR.
+    /// The incident: recorded PR (widgets#674) is someone else's merged PR.
     /// With `[auto_reap]` on, the worker must survive, with no merge stamp and
     /// no WorkerDone notice — on both polling paths.
     #[tokio::test]
@@ -10526,19 +10841,19 @@ enabled = true
 
         for batched in [false, true] {
             let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
-            let mut s = pr_session("w1", "Org/bellhop", 674);
+            let mut s = pr_session("w1", "Org/widgets", 674);
             s.status = SessionStatus::Working;
             store.upsert_session(&s).unwrap();
-            store.set_session_branch("w1", "mlops-5607-shared-home-lease-contender").unwrap();
+            store.set_session_branch("w1", "proj-5607-shared-home-lease-contender").unwrap();
 
             let fake = std::sync::Arc::new(FakeGithub::default());
             fake.pr_status_ok.lock().unwrap().insert(
-                ("Org".into(), "bellhop".into(), 674), merged_status(674, "mlops-4234-userns-sysctl-dev"),
+                ("Org".into(), "widgets".into(), 674), merged_status(674, "proj-4234-userns-sysctl-dev"),
             );
             let batch = std::sync::Arc::new(FakeBatchApi::default());
             let mut snap = open_snapshot(674);
-            snap.status = merged_status(674, "mlops-4234-userns-sysctl-dev");
-            batch.result.lock().unwrap().prs.insert(pr_key("Org/bellhop", 674), snap);
+            snap.status = merged_status(674, "proj-4234-userns-sysctl-dev");
+            batch.result.lock().unwrap().prs.insert(pr_key("Org/widgets", 674), snap);
             let engine = Engine::new_with_github_apis(
                 store.clone(),
                 fake as std::sync::Arc<dyn crate::github::GithubApi>,
@@ -10586,10 +10901,10 @@ enabled = true
         use crate::store::Store;
 
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
-        let mut bad = pr_session("bad", "Org/bellhop", 674);
+        let mut bad = pr_session("bad", "Org/widgets", 674);
         bad.merged_at = Some(1);
         store.upsert_session(&bad).unwrap();
-        store.set_session_branch("bad", "mlops-5607-lease").unwrap();
+        store.set_session_branch("bad", "proj-5607-lease").unwrap();
         let mut good = pr_session("good", "Org/repo", 8);
         good.merged_at = Some(1);
         store.upsert_session(&good).unwrap();
@@ -10601,7 +10916,7 @@ enabled = true
         let fake = std::sync::Arc::new(FakeGithub::default());
         {
             let mut m = fake.pr_status_ok.lock().unwrap();
-            m.insert(("Org".into(), "bellhop".into(), 674), merged_status(674, "mlops-4234-userns"));
+            m.insert(("Org".into(), "widgets".into(), 674), merged_status(674, "proj-4234-userns"));
             m.insert(("Org".into(), "repo".into(), 8), merged_status(8, "feat/good"));
             m.insert(("Org".into(), "repo".into(), 9), merged_status(9, "feat/other"));
         }
@@ -10660,8 +10975,8 @@ enabled = true
     }
 
     /// The real incident end to end: recorded branch is the spawn branch, the
-    /// worktree is gone, the reported URL names Radisson. bellhop#674 (no
-    /// provenance) is repaired; once re-adopted, Radisson#674 merging with a
+    /// worktree is gone, the reported URL names Quartz. widgets#674 (no
+    /// provenance) is repaired; once re-adopted, Quartz#674 merging with a
     /// differently-named head is Verified and handled normally.
     #[tokio::test]
     async fn provenance_verifies_the_real_pr_and_repair_still_clears_the_foreign_one() {
@@ -10673,12 +10988,12 @@ enabled = true
         std::fs::write(
             dir.join("w1.json"),
             serde_json::json!({
-                "agentReportedPrs": [{"number": "674", "url": "https://github.com/Org/Radisson/pull/674"}],
+                "agentReportedPrs": [{"number": "674", "url": "https://github.com/Org/Quartz/pull/674"}],
             }).to_string(),
         ).unwrap();
 
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
-        let mut s = pr_session("w1", "Org/bellhop", 674);
+        let mut s = pr_session("w1", "Org/widgets", 674);
         s.workspace_path = Some("/deleted/worktree".into());
         s.merged_at = Some(1);
         store.upsert_session(&s).unwrap();
@@ -10687,22 +11002,22 @@ enabled = true
         let fake = std::sync::Arc::new(FakeGithub::default());
         {
             let mut m = fake.pr_status_ok.lock().unwrap();
-            m.insert(("Org".into(), "bellhop".into(), 674), merged_status(674, "mlops-4234-userns-sysctl-dev"));
-            m.insert(("Org".into(), "Radisson".into(), 674), merged_status(674, "alice/mlops-5607-shared-home-lease-contender"));
+            m.insert(("Org".into(), "widgets".into(), 674), merged_status(674, "proj-4234-userns-sysctl-dev"));
+            m.insert(("Org".into(), "Quartz".into(), 674), merged_status(674, "alice/proj-5607-shared-home-lease-contender"));
         }
         let poller = Poller::new(github_engine(store.clone(), fake));
 
         poller.repair_misattributed_merges().await;
         let healed = store.get_session("w1").unwrap().unwrap();
-        assert!(healed.merged_at.is_none() && healed.pr_number.is_none(), "bellhop#674 has no provenance");
+        assert!(healed.merged_at.is_none() && healed.pr_number.is_none(), "widgets#674 has no provenance");
 
         // Re-adoption from the reported URL.
         poller.sync_sessions_metadata(&dir).await;
         let adopted = store.get_session("w1").unwrap().unwrap();
-        assert_eq!((adopted.repo.as_str(), adopted.pr_number), ("Org/Radisson", Some(674)));
+        assert_eq!((adopted.repo.as_str(), adopted.pr_number), ("Org/Quartz", Some(674)));
 
         assert_eq!(
-            poller.merge_attribution(&adopted, "alice/mlops-5607-shared-home-lease-contender"),
+            poller.merge_attribution(&adopted, "alice/proj-5607-shared-home-lease-contender"),
             Attribution::Verified,
         );
         poller.poll_github(false).await;
@@ -10721,10 +11036,10 @@ enabled = true
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
         let fake = std::sync::Arc::new(FakeGithub::default());
         let cases = [
-            ("radisson-uvlock-keyring", "Org/Radisson", 666, "mlops-5577-uvlock-keyring"),
-            ("dev-home-hydrate-core-pool", "Org/bellhop", 1160, "fix/mlops-5562-dev-home-jobs-pool"),
-            ("session-image-python-venv", "Org/rnd-base-docker-images", 275, "mlops-5561-session-image-python-venv"),
-            ("session-docker-network-docs", "Org/bellhop", 658, "mlops-4240-chained-cache-export"),
+            ("quartz-uvlock-keyring", "Org/Quartz", 666, "proj-5577-uvlock-keyring"),
+            ("dev-home-hydrate-core-pool", "Org/widgets", 1160, "fix/proj-5562-dev-home-jobs-pool"),
+            ("session-image-python-venv", "Org/base-images", 275, "proj-5561-session-image-python-venv"),
+            ("session-docker-network-docs", "Org/widgets", 658, "proj-4240-chained-cache-export"),
         ];
         for (id, repo, n, head) in cases {
             let mut s = pr_session(id, repo, n);
@@ -10785,12 +11100,12 @@ enabled = true
         use crate::store::Store;
 
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
-        let mut s = pr_session("w1", "Org/Radisson", 666);
+        let mut s = pr_session("w1", "Org/Quartz", 666);
         s.merged_at = Some(1);
         store.upsert_session(&s).unwrap();
         store.set_session_branch("w1", "w1").unwrap();
         let fake = std::sync::Arc::new(FakeGithub::default());
-        fake.pr_status_ok.lock().unwrap().insert(("Org".into(), "Radisson".into(), 666), merged_status(666, "mlops-5577-uvlock-keyring"));
+        fake.pr_status_ok.lock().unwrap().insert(("Org".into(), "Quartz".into(), 666), merged_status(666, "proj-5577-uvlock-keyring"));
         let poller = Poller::new(github_engine(store.clone(), fake));
 
         poller.repair_misattributed_merges().await;
@@ -10798,8 +11113,8 @@ enabled = true
         assert!(store.get_session("w1").unwrap().unwrap().merged_at.is_some());
     }
 
-    /// bellhop#658: the session reported Radisson#658, so the tracked
-    /// bellhop PR is excluded by provenance even though its recorded branch
+    /// widgets#658: the session reported Quartz#658, so the tracked
+    /// widgets PR is excluded by provenance even though its recorded branch
     /// is only the spawn default.
     #[tokio::test]
     async fn reported_urls_that_exclude_the_tracked_pr_are_a_mismatch() {
@@ -10811,16 +11126,16 @@ enabled = true
         std::fs::write(
             dir.join("session-docker-network-docs.json"),
             serde_json::json!({
-                "agentReportedPrs": [{"number": "658", "url": "https://github.com/Org/Radisson/pull/658"}],
+                "agentReportedPrs": [{"number": "658", "url": "https://github.com/Org/Quartz/pull/658"}],
             }).to_string(),
         ).unwrap();
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
-        let s = pr_session("session-docker-network-docs", "Org/bellhop", 658);
+        let s = pr_session("session-docker-network-docs", "Org/widgets", 658);
         store.upsert_session(&s).unwrap();
         store.set_session_branch(&s.id, &s.id).unwrap();
         let poller = Poller::new(Engine::new(store.clone()));
 
-        assert_eq!(poller.merge_attribution(&s, "mlops-4240-chained-cache-export"), Attribution::Mismatch);
+        assert_eq!(poller.merge_attribution(&s, "proj-4240-chained-cache-export"), Attribution::Mismatch);
     }
 
     /// An Interrupted worker is resumable, so a misattributed merge on it is
@@ -10831,13 +11146,13 @@ enabled = true
         use crate::store::Store;
 
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
-        let mut s = pr_session("w1", "Org/bellhop", 674);
+        let mut s = pr_session("w1", "Org/widgets", 674);
         s.status = SessionStatus::Interrupted;
         s.merged_at = Some(1);
         store.upsert_session(&s).unwrap();
-        store.set_session_branch("w1", "mlops-5607-lease").unwrap();
+        store.set_session_branch("w1", "proj-5607-lease").unwrap();
         let fake = std::sync::Arc::new(FakeGithub::default());
-        fake.pr_status_ok.lock().unwrap().insert(("Org".into(), "bellhop".into(), 674), merged_status(674, "mlops-4234-userns"));
+        fake.pr_status_ok.lock().unwrap().insert(("Org".into(), "widgets".into(), 674), merged_status(674, "proj-4234-userns"));
         let poller = Poller::new(github_engine(store.clone(), fake));
 
         poller.repair_misattributed_merges().await;
@@ -10855,17 +11170,17 @@ enabled = true
         use crate::store::Store;
 
         let store = std::sync::Arc::new(Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap());
-        let mut s = pr_session("w1", "Org/Radisson", 666);
+        let mut s = pr_session("w1", "Org/Quartz", 666);
         s.workspace_path = Some("/deleted/worktree".into());
         store.upsert_session(&s).unwrap();
         store.set_session_branch("w1", "w1").unwrap();
         let fake = std::sync::Arc::new(FakeGithub::default());
-        fake.pr_status_ok.lock().unwrap().insert(("Org".into(), "Radisson".into(), 666), merged_status(666, "mlops-5577-uvlock-keyring"));
+        fake.pr_status_ok.lock().unwrap().insert(("Org".into(), "Quartz".into(), 666), merged_status(666, "proj-5577-uvlock-keyring"));
         let engine = github_engine(store.clone(), fake);
         let mut rx = engine.subscribe();
         let poller = Poller::new(engine);
 
-        assert_eq!(poller.merge_attribution(&s, "mlops-5577-uvlock-keyring"), Attribution::Unknown);
+        assert_eq!(poller.merge_attribution(&s, "proj-5577-uvlock-keyring"), Attribution::Unknown);
         poller.poll_github(true).await;
 
         let after = store.get_session("w1").unwrap().unwrap();

@@ -1,4 +1,4 @@
-//! The Fleet tab's islands view (MLOPS-5339 slice 2) — one card per root
+//! The Fleet tab's islands view (PROJ-5339 slice 2) — one card per root
 //! orchestrator tree (plus one "Unparented sessions" card), matching
 //! `FleetAtScale.dc.html`. Structure (membership, bucketing, sort order,
 //! machine grouping) is drawn entirely from `ninox_overview::islands` —
@@ -55,7 +55,7 @@ const ROW_HEIGHT: f32 = 20.0;
 pub fn fleet_snapshot(app: &App) -> FleetSnapshot {
     let orchestrator_ids: HashSet<&str> = app.orchestrators.iter().map(|o| o.id.as_str()).collect();
     let members: Vec<FleetMember> = app.sessions.values()
-        // The prompt-agent singleton (MLOPS-5415) is never a fleet member —
+        // The prompt-agent singleton is never a fleet member —
         // same exclusion `ninox_core::fleet::snapshot::FleetSnapshot::load`
         // applies, but this in-memory rebuild (from `app.sessions`, not a
         // fresh `Store::load`) needs its own copy of the filter, since it
@@ -312,6 +312,51 @@ pub(crate) fn member_row<'a>(app: &'a App, island: &IslandKey, member: &IslandMe
         .into()
 }
 
+/// Height one member's status line adds under its row: 10px text at the
+/// default 1.3 line height, plus the 1px gap to the row above.
+const STATUS_LINE_PX: f32 = 14.0;
+/// Aligns the status line under the member's name: the tick, status dot and
+/// their spacing, which `ROW_FIXED_PX` also reserves.
+const STATUS_INDENT_PX: f32 = 9.0 + 7.0 + 12.0;
+
+/// The status line shown under a member row. Not for finished members,
+/// which are folded away by default.
+pub(crate) fn member_status_line(app: &App, member: &IslandMember) -> Option<ninox_core::status_line::StatusLine> {
+    let session = app.sessions.get(&member.id).filter(|s| !s.status.is_terminal())?;
+    Some(ninox_core::status_line::session_status_line(
+        session,
+        app.session_tasks.get(&member.id),
+        crate::components::lifecycle_status::now_millis(),
+    ))
+}
+
+/// One line, cut to the card width; the full text is on hover when cut.
+fn status_line_row<'a>(app: &App, line: ninox_core::status_line::StatusLine) -> Element<'a, Message> {
+    use ninox_core::status_line::StatusLineKind;
+    let color = match line.kind {
+        StatusLineKind::Blocked => tokens::AMBER,
+        StatusLineKind::None => tokens::DIM2,
+        _ => tokens::DIM,
+    };
+    let shown = pr_chip::fit_name(&line.text, 10.0, island_card_px(app) - ROW_FIXED_PX);
+    let truncated = shown != line.text;
+    let cell: Element<Message> = container(
+        text(shown).size(10).font(crate::style::SANS).color(color).wrapping(iced::widget::text::Wrapping::None),
+    )
+    .padding(Padding { top: 0.0, right: 0.0, bottom: 0.0, left: STATUS_INDENT_PX })
+    .into();
+    if truncated { super::shell::tree::hover_tip(cell, line.text) } else { cell }
+}
+
+/// A member's row with its status line underneath.
+fn member_with_status<'a>(app: &'a App, island: &IslandKey, member: &IslandMember) -> Element<'a, Message> {
+    let row = member_row(app, island, member);
+    match member_status_line(app, member) {
+        Some(line) => column![row, status_line_row(app, line)].spacing(1).into(),
+        None => row,
+    }
+}
+
 fn fold_row<'a>(key: IslandKey, done: usize, stopped: usize) -> Element<'a, Message> {
     let mut parts = Vec::new();
     if done > 0 { parts.push(format!("{done} done")); }
@@ -337,6 +382,7 @@ fn remote_band<'a>(app: &'a App, machine: &ninox_overview::islands::IslandMachin
         Some(ninox_core::types::MachineHealth::Connected) | None => ("connected", tokens::GREEN),
         Some(ninox_core::types::MachineHealth::Reconnecting) => ("reconnecting", tokens::AMBER),
         Some(ninox_core::types::MachineHealth::Unreachable) => ("unreachable", tokens::RED),
+        Some(ninox_core::types::MachineHealth::NeedsRepair) => ("needs repair", tokens::RED),
     };
     container(
         row![
@@ -405,7 +451,16 @@ pub(crate) fn island_meter(app: &App, island: &Island) -> Option<ninox_ui_shared
 
 pub(crate) fn island_head<'a>(app: &App, island: &Island) -> Element<'a, Message> {
     use crate::components::pr_chip::{fit_name, text_px};
-    let badge = island.needs_attention().then(|| format!("{} NEED YOU", island.summary.needs_you));
+    let archived = island.root.as_ref().and_then(|r| app.archived_info.get(r));
+    let badge = match archived {
+        Some(info) => Some(format!("ARCHIVED {}", ninox_core::fleet::format_local(info.archived_at))),
+        None => island.needs_attention().then(|| format!("{} NEED YOU", island.summary.needs_you)),
+    };
+    let (badge_bg, badge_fg) = if archived.is_some() {
+        (tokens::VIOLET_BADGE_BG, tokens::VIOLET_BADGE_FG)
+    } else {
+        (tokens::AMBER_BADGE_BG, tokens::AMBER_BADGE_FG)
+    };
     let meta = Some(island_meta(&island.summary)).filter(|m| !m.is_empty());
 
     // The title keeps its room first; the meta is dropped before the title
@@ -428,7 +483,7 @@ pub(crate) fn island_head<'a>(app: &App, island: &Island) -> Element<'a, Message
         name_cell(&island.name, fit_name(&island.name, HEAD_NAME_SIZE, avail - reserved), HEAD_NAME_SIZE, 18.0),
     ];
     if let Some(badge) = badge {
-        items.push(chip_pill(badge, tokens::AMBER_BADGE_BG, tokens::AMBER_BADGE_FG));
+        items.push(chip_pill(badge, badge_bg, badge_fg));
     }
     if let Some(meta) = meta.filter(|_| show_meta) {
         items.push(text(meta).size(10).font(crate::style::MONO).color(tokens::DIM2).wrapping(iced::widget::text::Wrapping::None).into());
@@ -465,10 +520,17 @@ fn member_rail<'a>(app: &'a App, island: &Island) -> Element<'a, Message> {
 
     let expanded = fold_expanded(app, &island.key);
 
-    let mut rows: Vec<Element<Message>> = visible.iter().map(|m| member_row(app, &island.key, m)).collect();
+    let mut status_lines = 0usize;
+    let mut rows: Vec<Element<Message>> = visible.iter().map(|m| {
+        status_lines += member_status_line(app, m).is_some() as usize;
+        member_with_status(app, &island.key, m)
+    }).collect();
     if !folded.is_empty() {
         if expanded {
-            rows.extend(folded.iter().map(|m| member_row(app, &island.key, m)));
+            rows.extend(folded.iter().map(|m| {
+                status_lines += member_status_line(app, m).is_some() as usize;
+                member_with_status(app, &island.key, m)
+            }));
         } else {
             rows.push(fold_row(island.key.clone(), done, stopped));
         }
@@ -476,7 +538,7 @@ fn member_rail<'a>(app: &'a App, island: &Island) -> Element<'a, Message> {
         rows.push(row![tick(), text("no workers — orchestrator only").size(10.5).font(crate::style::SANS_ITALIC).color(tokens::DIM2)].spacing(6).into());
     }
 
-    let strip_height = (rows.len() as f32 * ROW_HEIGHT).max(ROW_HEIGHT);
+    let strip_height = (rows.len() as f32 * ROW_HEIGHT + status_lines as f32 * STATUS_LINE_PX).max(ROW_HEIGHT);
     row![
         container(Space::new(0, 0)).width(Length::Fixed(1.0)).height(Length::Fixed(strip_height))
             .style(|_| container::Style { background: Some(Background::Color(RAIL_LINE)), ..Default::default() }),
@@ -485,6 +547,20 @@ fn member_rail<'a>(app: &'a App, island: &Island) -> Element<'a, Message> {
     ]
     .padding(Padding { top: 0.0, right: 11.0, bottom: 9.0, left: 15.0 })
     .into()
+}
+
+/// "archived 2026-11-28 14:02 · 4 workers", then the orchestrator's last summary.
+fn archived_line<'a>(info: &crate::app::ArchivedInfo) -> Element<'a, Message> {
+    let workers = format!("{} worker{}", info.workers, if info.workers == 1 { "" } else { "s" });
+    let mut col = column![text(format!("archived {} · {workers}", ninox_core::fleet::format_local(info.archived_at)))
+        .size(10)
+        .font(crate::style::MONO)
+        .color(tokens::DIM2)]
+    .spacing(2);
+    if let Some(summary) = info.summary.as_deref() {
+        col = col.push(text(summary.to_string()).size(10.5).font(crate::style::SANS).color(tokens::DIM));
+    }
+    container(col).padding(Padding { top: 0.0, right: 11.0, bottom: 6.0, left: 11.0 }).into()
 }
 
 fn island_card<'a>(app: &'a App, island: &Island, selected: bool) -> Element<'a, Message> {
@@ -496,6 +572,9 @@ fn island_card<'a>(app: &'a App, island: &Island, selected: bool) -> Element<'a,
         sections.push(remote_band(app, machine));
     }
     sections.push(island_head(app, island));
+    if let Some(info) = island.root.as_ref().and_then(|r| app.archived_info.get(r)) {
+        sections.push(archived_line(info));
+    }
     sections.push(status_bar(&island.summary));
     sections.push(member_rail(app, island));
 
@@ -611,8 +690,13 @@ fn toolbar<'a>(app: &'a App, all_islands: &[Island], shown: &[&Island]) -> Eleme
         ("Compact".to_string(), app.fleet_compact, Message::FleetSetCompact(true)),
     ];
 
-    let reapable = super::reap_modal::reapable(&app.sessions, &app.orchestrators).len();
+    let reapable = if app.show_archived { 0 } else { super::reap_modal::reapable(&app.sessions, &app.orchestrators).len() };
     let cleanup = (reapable > 0).then(|| cleanup_button(reapable));
+    let archived_toggle = (app.show_archived || app.archived_count > 0).then(|| archived_button(app.show_archived, app.archived_count));
+    let cleanup: Option<Element<'a, Message>> = match (cleanup, archived_toggle) {
+        (Some(c), Some(a)) => Some(row![c, a].spacing(12).align_y(Alignment::Center).into()),
+        (c, a) => c.or(a),
+    };
     // Not a nav tab: the top bar has no width left for one.
     let idle_n = app.idle.report.total;
     let cleanup: Option<Element<'a, Message>> = match (cleanup, (idle_n > 0).then(|| idle_button(idle_n))) {
@@ -635,6 +719,20 @@ fn idle_button<'a>(n: usize) -> Element<'a, Message> {
         .style(|_t, status| iced::widget::button::Style {
             background: Some(Background::Color(if matches!(status, iced::widget::button::Status::Hovered) { tokens::PANEL2 } else { tokens::PANEL })),
             text_color: tokens::AMBER,
+            border: Border { color: tokens::BORDER, width: 1.0, radius: 6.0.into() },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn archived_button<'a>(showing: bool, n: usize) -> Element<'a, Message> {
+    let label = if showing { "← Active fleets".to_string() } else { format!("Archived ({n})") };
+    iced::widget::button(text(label).size(11).font(crate::style::SANS).color(tokens::TEXT))
+        .on_press(Message::ArchivedToggle)
+        .padding([4, 10])
+        .style(move |_t, status| iced::widget::button::Style {
+            background: Some(Background::Color(if showing || matches!(status, iced::widget::button::Status::Hovered) { tokens::PANEL2 } else { tokens::PANEL })),
+            text_color: tokens::TEXT,
             border: Border { color: tokens::BORDER, width: 1.0, radius: 6.0.into() },
             ..Default::default()
         })
@@ -874,7 +972,7 @@ mod tests {
     fn member_chip_drops_the_plain_pr_text_when_pr_chips_are_drawn() {
         use ninox_core::session_prs::{PrState, SessionPr};
         let pr = |n, state| SessionPr {
-            repo: "o/bellhop".into(), number: n, url: String::new(), title: String::new(), state,
+            repo: "o/widgets".into(), number: n, url: String::new(), title: String::new(), state,
             draft: false, ci: ninox_core::pr_events::CiVerdict::None, passing: 0, failing: 0, pending: 0,
             changes_requested: false, approved: false, tracked: false,
         };

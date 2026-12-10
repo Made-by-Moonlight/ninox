@@ -971,10 +971,10 @@ pub(crate) mod tests {
     fn cycle_repo_filter_wraps_through_none_and_every_repo() {
         let mut b = sample();
         b.entries[0].repos = vec!["ninox".to_string()]; // ptyd (concepts)
-        b.entries[2].repos = vec!["bellhop".to_string()]; // socket (errors)
+        b.entries[2].repos = vec!["gateway".to_string()]; // socket (errors)
         assert_eq!(b.repo_filter, None);
         b.cycle_repo_filter(true);
-        assert_eq!(b.repo_filter.as_deref(), Some("bellhop"), "tied count, alphabetical first");
+        assert_eq!(b.repo_filter.as_deref(), Some("gateway"), "tied count, alphabetical first");
         b.cycle_repo_filter(true);
         assert_eq!(b.repo_filter.as_deref(), Some("ninox"));
         b.cycle_repo_filter(true);
@@ -1240,7 +1240,7 @@ pub(crate) mod tests {
         let mut b = sample();
         b.entries[0].repos = vec!["ninox".to_string()];
         b.entries[1].repos = vec!["ninox".to_string()];
-        b.entries[2].repos = vec!["bellhop".to_string()];
+        b.entries[2].repos = vec!["gateway".to_string()];
         let clusters = b.clusters();
         assert_eq!(clusters[0].label, "ninox");
         assert_eq!(clusters[0].count, 2);
@@ -1250,7 +1250,7 @@ pub(crate) mod tests {
     fn move_clusters_cursor_clamps_within_bounds() {
         let mut b = sample();
         b.entries[0].repos = vec!["ninox".to_string()];
-        b.entries[2].repos = vec!["bellhop".to_string()];
+        b.entries[2].repos = vec!["gateway".to_string()];
         let len = b.clusters().len();
         assert_eq!(b.clusters_cursor, 0);
         b.move_clusters_cursor(-1);
@@ -1266,7 +1266,7 @@ pub(crate) mod tests {
         let mut b = sample();
         b.entries[0].repos = vec!["ninox".to_string()];
         b.entries[1].repos = vec!["ninox".to_string()];
-        b.entries[2].repos = vec!["bellhop".to_string()];
+        b.entries[2].repos = vec!["gateway".to_string()];
         b.entries[3].repos = vec!["archipelago".to_string()];
         assert_eq!(b.selected_cluster_repo().as_deref(), Some("ninox"), "highest count first");
         b.clusters_cursor = 10;

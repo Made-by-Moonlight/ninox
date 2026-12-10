@@ -53,11 +53,17 @@ pub struct UsageSnapshot {
 /// Directory Ninox expects `claude`'s own per-project transcripts to live
 /// under. Honors `NINOX_CLAUDE_PROJECTS_DIR` as a test/override seam
 /// (mirrors `AppConfig::resolved_brain_path`'s `NINOX_BRAIN` pattern);
+/// then `$CLAUDE_CONFIG_DIR/projects` as Claude Code itself resolves it;
 /// otherwise `~/.claude/projects`.
 pub fn claude_projects_dir() -> PathBuf {
     if let Ok(p) = std::env::var("NINOX_CLAUDE_PROJECTS_DIR") {
         if !p.is_empty() {
             return PathBuf::from(p);
+        }
+    }
+    if let Ok(p) = std::env::var("CLAUDE_CONFIG_DIR") {
+        if !p.is_empty() {
+            return PathBuf::from(p).join("projects");
         }
     }
     dirs::home_dir()
@@ -276,10 +282,30 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn projects_dir_prefers_ninox_override_then_claude_config_dir() {
+        let _guard = ENV_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let prior = (
+            std::env::var("NINOX_CLAUDE_PROJECTS_DIR").ok(),
+            std::env::var("CLAUDE_CONFIG_DIR").ok(),
+        );
+        std::env::remove_var("NINOX_CLAUDE_PROJECTS_DIR");
+        std::env::set_var("CLAUDE_CONFIG_DIR", "/cfg");
+        assert_eq!(claude_projects_dir(), PathBuf::from("/cfg/projects"));
+        std::env::set_var("NINOX_CLAUDE_PROJECTS_DIR", "/override");
+        assert_eq!(claude_projects_dir(), PathBuf::from("/override"));
+        for (key, value) in [("NINOX_CLAUDE_PROJECTS_DIR", prior.0), ("CLAUDE_CONFIG_DIR", prior.1)] {
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
+
+    #[test]
     fn slug_replaces_non_alphanumeric_with_dash() {
         assert_eq!(
-            claude_project_slug("/Users/dev/Library/Application Support/ninox/orchestrator/2"),
-            "-Users-dev-Library-Application-Support-ninox-orchestrator-2",
+            claude_project_slug("/Users/alice.smith/Library/Application Support/ninox/orchestrator/2"),
+            "-Users-alice-smith-Library-Application-Support-ninox-orchestrator-2",
         );
     }
 

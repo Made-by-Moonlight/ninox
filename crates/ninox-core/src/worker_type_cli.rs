@@ -4,7 +4,7 @@
 //!
 //! `list`/`show`/`export` are read-only and open to any caller (orchestrator,
 //! worker, or a bare human/CLI call — see the worker-types-backend design
-//! spec and MLOPS-5416's brief: an agent needs to inspect types to know what
+//! spec and PROJ-5416's brief: an agent needs to inspect types to know what
 //! it may spawn). The mutating operations (`create`/`edit`/`delete`/`reset`/
 //! `import`) are NOT open to everyone: `can_spawn` enforcement in
 //! `ninox spawn` is meaningless if any caller can simply edit its own
@@ -84,7 +84,7 @@ fn ensure_not_own_type(scope: &MutationScope, target_canonical: &str) -> Result<
 
 /// Refuses an authorized AGENT (never the user) from creating, editing,
 /// resetting, deleting, or importing over a hidden/system type (e.g.
-/// MLOPS-5415's `prompt`) — `is_hidden` is the OR of the target's current
+/// PROJ-5415's `prompt`) — `is_hidden` is the OR of the target's current
 /// hidden flag (if it already exists) and the incoming entry's own hidden
 /// flag (so an agent can't launder a hidden type through an edit that also
 /// flips it to non-hidden, or vice versa create a brand-new hidden type).
@@ -213,7 +213,7 @@ pub fn editor_list() -> Result<Vec<Entry>> {
 
 /// `ninox worker-type show <name>` — the effective (builtin-defaults +
 /// config-overlay) spec for one name, alias-resolved. Showing a hidden type
-/// by its exact name is allowed (an agent debugging MLOPS-5415's `prompt`
+/// by its exact name is allowed (an agent debugging PROJ-5415's `prompt`
 /// type still needs to inspect it) — only `list` and `ninox spawn --type`
 /// hide it.
 pub fn show(name: &str) -> Result<Entry> {

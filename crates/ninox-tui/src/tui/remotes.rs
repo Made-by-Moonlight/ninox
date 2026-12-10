@@ -38,6 +38,7 @@ mod tests {
             ssh_target: format!("user@{id}"),
             remote_session: "default".to_string(),
             enabled: true,
+            bootstrap: Default::default(),
         }
     }
 

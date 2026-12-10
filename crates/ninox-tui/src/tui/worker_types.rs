@@ -1,8 +1,6 @@
 //! The Worker Types tab: `[[worker_types]]` as a list+form editor, per
-//! item 7's management-screen design
-//! (`docs/superpowers/specs/2026-10-21-fleet-overview-ui-vision-design.md`)
-//! and the worker-types-backend spec's data model
-//! (`docs/superpowers/specs/2026-10-22-worker-types-backend-design.md`).
+//! the fleet overview's management-screen design and the worker-types
+//! backend's data model.
 //!
 //! Mirrors `settings.rs`'s shape (`Field`/`Change`/read-apply-write-reload)
 //! but scoped to one `WorkerTypeSpec` at a time, plus a name list: builtin

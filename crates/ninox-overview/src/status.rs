@@ -1,6 +1,6 @@
 //! Member status classification for the island model. `has_pending_user_request`
 //! is a direct-to-the-human-user signal — e.g. the not-yet-shipped
-//! MLOPS-5184 "ninox user-request" feature (an agent asking the user for
+//! PROJ-5184 "ninox user-request" feature (an agent asking the user for
 //! sign-off). It is NOT `FleetSnapshot.open_requests` (`ninox request-work`
 //! items): those go from a worker to its *orchestrator* and are routine
 //! orchestrator business, not something that needs the human user — see

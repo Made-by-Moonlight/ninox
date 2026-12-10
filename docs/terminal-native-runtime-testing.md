@@ -48,8 +48,9 @@ tmux's own mouse setting doesn't matter. For brain entries, point
 Your existing tmux sessions keep working: an operation on an existing
 session goes to ptyd only if ptyd holds that pane, and everything else
 falls back to tmux. New sessions use `[runtime] backend`. The default is
-`tmux`, so the desktop app is unchanged. Opt in to the tmux-free runtime
-with `backend = "ptyd"` under `[runtime]` in `config.toml`; the TUI renders
+`ptyd`, which needs no tmux installed; a live tmux fleet from before the
+default flipped keeps working until its sessions end. Pin the old runtime
+with `backend = "tmux"` under `[runtime]` in `config.toml`; the TUI renders
 both kinds of session either way.
 
 | Try | Expect |

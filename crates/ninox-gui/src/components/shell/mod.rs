@@ -1,8 +1,6 @@
 //! The v1 shell: nav bar, collapsible tree, centre content + always-on
 //! ninox prompt, detail panel, and the bottom context-action row. Replaces
-//! the removed `components::sidebar` cream masthead/TOC — see
-//! `docs/superpowers/plans/2026-10-27-v1-gui-shell.md` for the full PR plan
-//! and the design tokens' provenance.
+//! the removed `components::sidebar` cream masthead/TOC.
 
 pub mod nav;
 pub mod owl_mark;
@@ -34,7 +32,7 @@ use crate::components::fleet_detail;
 /// computed once by `app::iced_view` and threaded through to the tree (and
 /// now the detail panel/action row) so an orchestrator row can highlight
 /// its island without a second `fleet_islands::build_fleet_islands` call
-/// (MLOPS-5339 slice 2 round-1 feedback, item 3). `edges`: the open
+/// (PROJ-5339 slice 2 round-1 feedback, item 3). `edges`: the open
 /// island's hierarchy edges (`fleet_focus::nodes_for_island`'s second
 /// element) when one is open — likewise computed once by `iced_view` and
 /// threaded through, rather than called again here, since `fleet_focus`
@@ -53,7 +51,8 @@ pub fn shell<'a>(
         .and_then(|key| islands.and_then(|is| is.iter().find(|i| &i.key == key)))
         .map(|i| i.name.as_str());
 
-    let detail_ctx = fleet_detail::context(&app.view, &app.fleet_nav, islands);
+    let fleet_mode = app.config.gui.view == ninox_core::config::GuiView::Fleet;
+    let detail_ctx = if fleet_mode { fleet_detail::context(&app.view, &app.fleet_nav, islands) } else { None };
 
     let centre: Element<Message> = container(centre).width(Length::Fill).height(Length::Fill).style(|_| {
         container::Style {
@@ -78,7 +77,8 @@ pub fn shell<'a>(
         column(centre_column).width(Length::Fill).height(Length::Fill).into(),
     ];
     // A selected ghost replaces the session detail on Fleet and Plans.
-    let ghost_detail = matches!(app.view, crate::app::View::Fleet | crate::app::View::Plans)
+    let ghost_detail = (matches!(app.view, crate::app::View::Plans)
+        || (fleet_mode && matches!(app.view, crate::app::View::Fleet)))
         .then(|| crate::components::ghost_plans::detail_panel(app))
         .flatten();
     let ghost_detail_open = ghost_detail.is_some();

@@ -449,7 +449,7 @@ mod tests {
         // `DarkGray`.
         let content = CardContent {
             kind_harness: "IMPL · claude-code".into(),
-            name: "mlops-9999-example".into(),
+            name: "proj-9999-example".into(),
             brief: "a brief worth keeping".into(),
             activity_or_tag: "✓ PR #42 · 3/3".into(),
             status_color: Color::Green,
@@ -459,7 +459,7 @@ mod tests {
             let lines = rendered_lines(&content, selected);
             let joined = lines.join("\n");
             assert!(joined.contains("IMPL"), "line 1 (type · harness) missing, selected={selected}:\n{joined}");
-            assert!(joined.contains("mlops-9999-example"), "line 2 (name) missing, selected={selected}:\n{joined}");
+            assert!(joined.contains("proj-9999-example"), "line 2 (name) missing, selected={selected}:\n{joined}");
             assert!(joined.contains("a brief worth keeping"), "line 3 (brief) missing, selected={selected}:\n{joined}");
             assert!(joined.contains("PR #42"), "line 4 (activity/tag) missing, selected={selected}:\n{joined}");
         }

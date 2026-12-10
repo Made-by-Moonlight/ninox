@@ -1,4 +1,4 @@
-//! Clickable PR chips: one pill per PR (`bellhop#1466`) coloured by state,
+//! Clickable PR chips: one pill per PR (`widgets#1466`) coloured by state,
 //! then a `+N` pill for the rest. A PR chip opens the PR in the browser;
 //! `+N` opens the session, whose side panel lists every PR. Both are
 //! buttons so they capture the press before a card or row around them
@@ -235,7 +235,7 @@ mod tests {
 
     fn pr(state: PrState) -> SessionPr {
         SessionPr {
-            repo: "o/bellhop".into(), number: 1466, url: "https://github.com/o/bellhop/pull/1466".into(),
+            repo: "o/widgets".into(), number: 1466, url: "https://github.com/o/widgets/pull/1466".into(),
             title: "Spoke sizing".into(), state, draft: false, ci: CiVerdict::Passed,
             passing: 3, failing: 0, pending: 0, changes_requested: false, approved: false, tracked: true,
         }
@@ -297,8 +297,8 @@ mod tests {
         p.repo = "o/a-very-long-repository-name".into();
         let l = label(&p, CARD_LABEL_CHARS);
         assert!(l.chars().count() <= CARD_LABEL_CHARS && l.ends_with("#1466") && l.contains('…'), "{l}");
-        assert_eq!(label(&pr(PrState::Open), CARD_LABEL_CHARS), "bellhop#1466");
-        assert_eq!(label(&pr(PrState::Open), 9), "bel…#1466");
+        assert_eq!(label(&pr(PrState::Open), CARD_LABEL_CHARS), "widgets#1466");
+        assert_eq!(label(&pr(PrState::Open), 9), "wid…#1466");
     }
 
     #[test]
@@ -320,7 +320,7 @@ mod tests {
     #[test]
     fn plan_folds_chips_before_the_name_gives_way() {
         let three = prs(3);
-        let name_px = text_px("mlops-5578-free-nodes-by-size", 11.0);
+        let name_px = text_px("proj-5578-free-nodes-by-size", 11.0);
         let wide = name_px + 400.0;
         assert_eq!(plan(&three, name_px, wide, 2, 14, Some(8)), ChipPlan::Chips { max: 2, label_chars: 14 });
         let one = name_px + ChipPlan::Chips { max: 1, label_chars: 14 }.width(&three);
@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn fit_name_never_exceeds_its_budget() {
         for avail in [40.0, 95.0, 160.0, 400.0] {
-            let shown = fit_name("mlops-5870-ray-migrated-source-sweeper", 11.0, avail);
+            let shown = fit_name("proj-5870-ray-migrated-source-sweeper", 11.0, avail);
             assert!(shown.chars().count() == 1 || text_px(&shown, 11.0) <= avail, "{shown:?} in {avail}");
         }
         assert_eq!(fit_name("w-parser", 11.0, 400.0), "w-parser");

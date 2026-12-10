@@ -233,14 +233,29 @@ fn header<'a>(app: &'a App, now_ms: i64) -> Element<'a, Message> {
     });
     container(
         row![
-            text("❯")
-                .size(13)
-                .font(crate::style::NERD)
-                .color(tokens::VIOLET),
-            text("Ninox prompt")
-                .size(13)
-                .font(crate::style::SANS)
-                .color(tokens::TEXT),
+            button(
+                row![
+                    text("\u{f078}")
+                        .size(11)
+                        .font(crate::style::NERD)
+                        .color(tokens::VIOLET),
+                    text("Ninox prompt")
+                        .size(13)
+                        .font(crate::style::SANS)
+                        .color(tokens::TEXT),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .on_press(Message::NinoxDrawerCollapse)
+            .padding(Padding { top: 4.0, right: 8.0, bottom: 4.0, left: 8.0 })
+            .style(|_t, status| button::Style {
+                background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                    .then(|| Background::Color(tokens::BORDER)),
+                border: Border { radius: 6.0.into(), ..Default::default() },
+                text_color: tokens::TEXT,
+                ..Default::default()
+            }),
             dot,
             text(status_line(status, drawer.context_pct))
                 .size(11.5)
@@ -263,6 +278,20 @@ fn header<'a>(app: &'a App, now_ms: i64) -> Element<'a, Message> {
         left: 16.0,
     })
     .into()
+}
+
+/// Violet strip across the drawer's top edge, marking it as its own layer.
+fn accent_rule<'a>() -> Element<'a, Message> {
+    container(Space::new(Length::Fill, 2))
+        .style(|_| container::Style {
+            background: Some(Background::Color(tokens::VIOLET)),
+            border: Border {
+                radius: iced::border::Radius { top_left: 12.0, top_right: 12.0, bottom_right: 0.0, bottom_left: 0.0 },
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
 }
 
 fn rule<'a>() -> Element<'a, Message> {
@@ -525,14 +554,14 @@ pub fn reply_drawer(app: &App) -> Option<Element<'_, Message>> {
     ))
     .height(Length::Fill);
 
-    let panel = container(column![header(app, now_ms), rule(), conversation])
+    let panel = container(column![accent_rule(), header(app, now_ms), rule(), conversation])
         .width(Length::Fill)
         .height(drawer_height(app.window_height))
         .style(|_| container::Style {
-            background: Some(Background::Color(tokens::PANEL)),
+            background: Some(Background::Color(tokens::DRAWER_SURFACE)),
             border: Border {
-                color: Color::from_rgb8(0x2f, 0x37, 0x50),
-                width: 1.0,
+                color: tokens::DRAWER_BORDER,
+                width: 1.5,
                 radius: iced::border::Radius {
                     top_left: 12.0,
                     top_right: 12.0,
@@ -554,19 +583,24 @@ pub fn reply_drawer(app: &App) -> Option<Element<'_, Message>> {
     // view stacked underneath.
     let panel = mouse_area(panel).on_press(Message::Noop);
 
-    Some(
-        container(panel)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(Alignment::End)
-            .padding(Padding {
-                top: 0.0,
-                right: 14.0,
-                bottom: 0.0,
-                left: 14.0,
-            })
-            .into(),
+    let scrim = mouse_area(
+        container(Space::new(Length::Fill, Length::Fill)).style(|_| container::Style {
+            background: Some(Background::Color(tokens::DRAWER_SCRIM)),
+            ..Default::default()
+        }),
     )
+    .on_press(Message::NinoxDrawerCollapse);
+    let docked = container(panel)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::End)
+        .padding(Padding {
+            top: 0.0,
+            right: 14.0,
+            bottom: 0.0,
+            left: 14.0,
+        });
+    Some(iced::widget::stack![scrim, docked].into())
 }
 
 /// The collapsed drawer: one line above the prompt bar that reopens it.
@@ -661,8 +695,8 @@ mod tests {
 
     fn sessions() -> Vec<(String, String)> {
         vec![
-            ("o1".into(), "Bellhop api crashing".into()),
-            ("w1".into(), "mlops-5372-bellhop-dashboard-resources".into()),
+            ("o1".into(), "Widgets api crashing".into()),
+            ("w1".into(), "proj-5372-widgets-dashboard-resources".into()),
             ("w1".into(), "w1".into()),
         ]
     }
@@ -671,34 +705,34 @@ mod tests {
     fn linkify_links_session_names_and_known_prs() {
         let prs = vec![(1099, "https://github.com/o/r/pull/1099".to_string())];
         let out = linkify(
-            "Work is on **mlops-5372-bellhop-dashboard-resources** (PR #1099, open) and #7.",
+            "Work is on **proj-5372-widgets-dashboard-resources** (PR #1099, open) and #7.",
             &sessions(),
             &prs,
         );
         assert_eq!(
             out,
-            "Work is on **[mlops-5372-bellhop-dashboard-resources](https://ninox.invalid/session/w1)** \
+            "Work is on **[proj-5372-widgets-dashboard-resources](https://ninox.invalid/session/w1)** \
              (PR [#1099](https://github.com/o/r/pull/1099), open) and #7.",
         );
     }
 
     #[test]
     fn linkify_respects_word_boundaries_and_short_terms() {
-        let out = linkify("w1 and w12 and xBellhop api crashing", &sessions(), &[]);
+        let out = linkify("w1 and w12 and xWidgets api crashing", &sessions(), &[]);
         assert_eq!(
-            out, "w1 and w12 and xBellhop api crashing",
+            out, "w1 and w12 and xWidgets api crashing",
             "w1 is under 3 chars; a mid-word match never links"
         );
-        let out = linkify("Ask Bellhop api crashing.", &sessions(), &[]);
+        let out = linkify("Ask Widgets api crashing.", &sessions(), &[]);
         assert_eq!(
             out,
-            "Ask [Bellhop api crashing](https://ninox.invalid/session/o1)."
+            "Ask [Widgets api crashing](https://ninox.invalid/session/o1)."
         );
     }
 
     #[test]
     fn linkify_skips_code_and_existing_links() {
-        let md = "```\nBellhop api crashing\n```\nrun `Bellhop api crashing` now\n[x](y) Bellhop api crashing";
+        let md = "```\nWidgets api crashing\n```\nrun `Widgets api crashing` now\n[x](y) Widgets api crashing";
         assert_eq!(linkify(md, &sessions(), &[]), md);
     }
 

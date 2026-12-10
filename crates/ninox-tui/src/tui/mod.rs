@@ -950,6 +950,44 @@ async fn perform(
 ) -> anyhow::Result<bool> {
     match action {
         Action::None => {}
+        Action::Refresh => {
+            st.fleet.nav.selected_island = None;
+            st.fleet.nav.open = None;
+            refresh(st, store);
+        }
+        Action::ArchiveStart(id) => match engine.plan_archive(&id) {
+            Err(e) => st.notify(Level::Warn, format!("can't archive {id}: {e}")),
+            Ok(plan) => {
+                let stop = plan.needs_stop();
+                let detail = archive_detail(&plan);
+                st.modal = Some(state::Modal::Confirm(state::Pending::Archive { id, stop, detail }));
+            }
+        },
+        Action::Archive { id, stop } => run_op(st, lp, id, false, {
+            let engine = Arc::clone(engine);
+            move |id| async move {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+                match engine.archive_orchestrator(&id, stop, now).await {
+                    Ok(stopped) if stopped.is_empty() => Ok(format!("archived {id}")),
+                    Ok(stopped) => Ok(format!("stopped {} and archived {id}", stopped.len())),
+                    Err(e) => Err(format!("archive {id}: {}", ninox_ui_shared::archive::describe_error(&e).lines().next().unwrap_or_default())),
+                }
+            }
+        }),
+        Action::Revive(id) => run_op(st, lp, id, false, {
+            let engine = Arc::clone(engine);
+            move |id| async move {
+                use ninox_ui_shared::archive::ReviveOutcome;
+                let config = AppConfig::load_or_default();
+                match ninox_ui_shared::archive::revive_orchestrator(engine, &id, &config, false, true).await {
+                    Ok(ReviveOutcome::Resumed(_)) => Ok(format!("revived {id} (conversation resumed); its workers stay stopped")),
+                    Ok(ReviveOutcome::Fresh(_)) => Ok(format!("revived {id} on a fresh conversation; its workers stay stopped")),
+                    Ok(ReviveOutcome::Queued(msg)) => Ok(format!("{id} unarchived; {msg}")),
+                    Ok(ReviveOutcome::Unarchived) => Ok(format!("{id} unarchived")),
+                    Err(e) => Err(format!("revive {id}: {e}")),
+                }
+            }
+        }),
         Action::Quit => return Ok(true),
         Action::Write { pane, bytes } => lp.hub.write(&pane, bytes),
         Action::Connect(id) => {
@@ -1380,7 +1418,7 @@ async fn perform(
             }
         }
         Action::LoadSpawnForm => match spawn::load() {
-            Ok(cfg) => st.spawn_form = spawn::build(&cfg),
+            Ok(cfg) => st.spawn_form = spawn::build_with(&cfg, st.rows.iter().map(|r| &r.session)),
             Err(e) => st.notify(Level::Error, e),
         },
         Action::LoadWorkerTypes => st.worker_types.reload(worker_types::load()),
@@ -2123,12 +2161,47 @@ fn machine_add_suspended(terminal: &mut Term, exe: &std::path::Path, host: &str,
     })
 }
 
+fn archived_info(store: &Store, rows: &[state::Row]) -> std::collections::HashMap<String, state::ArchivedInfo> {
+    store
+        .archived_orchestrators()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(id, archived_at)| {
+            let workers = rows.iter().filter(|r| !r.is_orchestrator && r.group.as_deref() == Some(id.as_str())).count();
+            let summary = rows.iter().find(|r| r.id() == id).and_then(|r| r.session.summary.clone());
+            (id, state::ArchivedInfo { archived_at, workers, summary })
+        })
+        .collect()
+}
+
+/// One line for the archive confirmation: what stops, and the open PRs that stay tracked.
+fn archive_detail(plan: &ninox_core::events::ArchivePlan) -> String {
+    let mut parts = Vec::new();
+    let live: Vec<&str> = plan.live.iter().map(|s| s.name.as_str()).chain(plan.queued.iter().map(String::as_str)).collect();
+    if !live.is_empty() {
+        parts.push(format!("stops {} live: {}", live.len(), live.join(", ")));
+    }
+    if !plan.open_prs.is_empty() {
+        let prs: Vec<String> = plan.open_prs.iter().map(|(_, p)| p.label()).collect();
+        parts.push(format!("open PRs stay tracked: {}", prs.join(", ")));
+    }
+    if parts.is_empty() {
+        parts.push("hides the fleet; nothing is deleted".into());
+    }
+    parts.join(" · ")
+}
+
 fn refresh(st: &mut TuiState, store: &Store) {
     // Read before sessions: every request's asker existed before it asked,
     // so this order never shows a just-spawned asker as missing (= stale).
     let pending_user_requests = store.open_user_requests(None);
     let config = AppConfig::load_or_default();
-    let Ok(view) = ninox_ui_shared::session_queue::queue_view(store, &config) else {
+    let view = if st.show_archived {
+        ninox_ui_shared::session_queue::archived_view(store, &config)
+    } else {
+        ninox_ui_shared::session_queue::queue_view(store, &config)
+    };
+    let Ok(view) = view else {
         return;
     };
     let ninox_ui_shared::session_queue::QueueView { sessions, orchestrators: orchs, positions, limits } = view;
@@ -2139,15 +2212,23 @@ fn refresh(st: &mut TuiState, store: &Store) {
         st.set_workspace_rows(crate::tui::workspaces_panel::collect(store, crate::tui::workspaces_panel::retention_millis()));
     }
     st.brain_lines = sessions.iter().map(|s| (s.id.clone(), ninox_core::brain_set::session_brains_line(s, &config))).collect();
+    st.grants = ninox_core::grants_view::grant_rows(
+        store,
+        &ninox_core::grants_view::GrantScope::All,
+        ninox_core::prompt_anchor::now_secs(),
+    )
+    .unwrap_or_default();
     let mut new_rows = build_rows(ninox_ui_shared::cli::group_sessions(sessions, orchs), &machine_health, &positions);
     let mut session_prs = ninox_core::session_prs::for_sessions(store, new_rows.iter().map(|r| &r.session));
     for r in &mut new_rows {
         r.prs = session_prs.remove(r.id()).unwrap_or_default();
     }
+    st.archived_info = if st.show_archived { archived_info(store, &new_rows) } else { Default::default() };
     st.apply_rows(new_rows);
     st.fleet.sync(&st.rows, &machine_health);
     st.fleet.sync_detail_pr(&st.rows, store);
     st.pr_watches = store.list_pr_watches().unwrap_or_default();
+    st.session_tasks = store.all_session_tasks().unwrap_or_default();
     st.pending_user_requests = pending_user_requests.unwrap_or_default();
     let idle_now = ninox_ui_shared::idle_cli::now_millis();
     if let Ok(report) = ninox_core::idle_workers::load_report(store, &config.idle_workers, idle_now) {

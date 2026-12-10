@@ -131,6 +131,21 @@ pub async fn worker_context(store: &Store, config: &AppConfig, session_id: &str)
     out.push_str(worker_footer(session_id, orchestrator, config.pr_watch.enabled).trim_start());
     out.push_str(&crate::lifecycle::reactions::format_definition_of_done(&session.success_criteria));
     out.push_str(&identity_note(store, config, session_id, None).await);
+    match crate::grants::worker_trust_paragraph(store, session_id) {
+        Ok(paragraph) => {
+            out.push_str("\n\n");
+            out.push_str(&paragraph);
+        }
+        Err(e) => tracing::warn!("session start: no grant trust text for {session_id}: {e:#}"),
+    }
+    match crate::grants::render_all_active(store, session_id, crate::prompt_anchor::now_secs()) {
+        Ok(Some(grants)) => {
+            out.push_str("\n\n");
+            out.push_str(&grants);
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("session start: cannot render grants for {session_id}: {e:#}"),
+    }
     Some(out)
 }
 
@@ -212,7 +227,9 @@ pub fn worker_footer(id: &str, orch_id: &str, pr_watch_enabled: bool) -> String 
          Ninox will retry, so do not resend.\n\
          Report back with `ninox send` when (a) you are blocked and need \
          a decision, or (b) the PR is open. You finish yourself with \
-         `ninox complete`, as described in the Definition of done.",
+         `ninox complete`, as described in the Definition of done.\n\n\
+         Keep your task list current (TodoWrite, or TaskCreate/TaskUpdate): \
+         Ninox mirrors it, and it is what the user sees you doing.",
     );
     if pr_watch_enabled {
         footer.push_str(
@@ -324,6 +341,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_worker_session_start_states_the_trust_boundary_and_shows_active_grants() {
+        let f = fixture();
+        add_worker(&f, "w1", Some("orch"), vec![]);
+        f.store.upsert_orchestrator(&crate::types::Orchestrator { id: "orch".into(), name: "orch".into(), created_at: 1 }).unwrap();
+        let now = crate::prompt_anchor::now_secs();
+        let transcript = f.sessions.join("orch-transcript.jsonl");
+        crate::transcript_anchor::fixtures::write(
+            &transcript,
+            &[crate::transcript_anchor::fixtures::typed(
+                "u1",
+                &crate::transcript_anchor::fixtures::iso(now - 5),
+                "yes go ahead and push the branch",
+            )],
+        );
+        let text = session_context(&f.store, &AppConfig::default(), "w1", "startup", "ninox", &f.sessions).await.unwrap();
+        assert!(text.contains("same OS user") && text.contains("not a grant"), "{text}");
+        assert!(!text.contains("typed to orch"), "no grant yet: {text}");
+
+        let to = vec!["w1".to_string()];
+        crate::grants::create_grants(
+            &f.store, "orch",
+            &crate::grants::ForwardRequest { to: &to, quote: "yes go ahead and push the branch", allow: &[], note: None, lifetime_secs: 3600 },
+            &transcript, now,
+        )
+        .unwrap();
+        for source in ["startup", "resume", "compact"] {
+            let text = session_context(&f.store, &AppConfig::default(), "w1", source, "ninox", &f.sessions).await.unwrap();
+            assert!(text.contains("[ninox verified user approval · tag "), "{source}: {text}");
+            assert!(text.contains("ninox grant verify"), "{source}: {text}");
+            assert!(text.contains("\"yes go ahead and push the branch\""), "{source}: {text}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_worker_gets_its_footer_and_definition_of_done_on_every_source() {
         use crate::worker_type::SuccessCriterion;
         let f = fixture();
@@ -333,6 +384,7 @@ mod tests {
             assert!(text.starts_with("---\nNinox session `w1` · orchestrator `orch`"), "{source}: {text}");
             assert!(text.contains("ninox send orch") && text.contains("ninox capabilities --worker"), "{source}");
             assert!(text.contains("**Definition of done:**") && text.contains("ninox complete"), "{source}");
+            assert!(text.contains("Keep your task list current"), "{source}: workers must be told the user sees the list");
             assert!(!text.contains("# Ninox Orchestrator"), "{source}: a worker gets no orchestrator role");
         }
     }

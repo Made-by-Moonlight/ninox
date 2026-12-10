@@ -222,7 +222,7 @@ pub struct Session {
     /// UUID ninox assigned this session's `claude` CLI process at spawn
     /// time (`--session-id <uuid>`), used to resume the exact same
     /// conversation later (`--resume <uuid>`) if the tmux pane dies
-    /// out from under it (see `docs/superpowers/specs/2026-07-06-session-resume-design.md`).
+    /// out from under it.
     /// `None` for legacy sessions and for harnesses with no `resume_args`.
     #[serde(default)]
     pub claude_session_id: Option<String>,
@@ -524,8 +524,7 @@ pub struct HumanConsoleIdentity {
 
 /// An orchestrator's registered goals/plan markdown doc — a pointer
 /// (`file_path`), not the content itself. The desktop app polls the file
-/// on disk and re-reads it on mtime change; see
-/// `docs/superpowers/specs/2026-08-26-orchestrator-plan-tracking-design.md`.
+/// on disk and re-reads it on mtime change; 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct OrchestratorPlan {
     pub orchestrator_id: String,
@@ -789,6 +788,9 @@ pub enum MachineHealth {
     Connected,
     Reconnecting,
     Unreachable,
+    /// Reachable, but something that needs an install is missing on the
+    /// remote (binary, tmux, ...); `ninox remote repair <id>` fixes it.
+    NeedsRepair,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

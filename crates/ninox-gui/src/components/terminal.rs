@@ -124,6 +124,8 @@ pub struct TerminalState {
     /// real size (see `apply_size_notice`), which another client sharing a
     /// ptyd pane can change.
     wanted: (u16, u16),
+    /// The size last sent to the pty (the spawn size until then).
+    sent: (u16, u16),
     /// Tail of the last chunk that may be the start of a size notice.
     held: Vec<u8>,
     /// The stream carries size notices, so only they may resize the grid:
@@ -194,6 +196,7 @@ impl TerminalState {
             scrollback: Default::default(),
             parser: Processor::new(),
             wanted: (cols, rows),
+            sent: (cols, rows),
             held: Vec::new(),
             sized_by_notices: false,
         }
@@ -239,6 +242,20 @@ impl TerminalState {
         if self.grid_size() != (cols, rows) {
             self.resize_grid(cols, rows);
         }
+    }
+
+    /// The size last sent to the pty.
+    pub fn sent(&self) -> (u16, u16) {
+        self.sent
+    }
+
+    pub fn mark_sent(&mut self, cols: u16, rows: u16) {
+        self.sent = (cols, rows);
+    }
+
+    /// The size this view last asked for.
+    pub fn wanted(&self) -> (u16, u16) {
+        self.wanted
     }
 
     /// The pane was last sized by another client, so this view shows it at
@@ -298,9 +315,16 @@ impl TerminalState {
     /// host's notice, since the pane may be held at another client's size.
     pub fn resize(&mut self, cols: u16, rows: u16) {
         self.wanted = (cols, rows);
-        if !self.sized_by_notices {
+        if !self.sized_by_notices && !self.has_grid_size(cols, rows) {
             self.resize_grid(cols, rows);
         }
+    }
+
+    /// A same-size resize must not run: `resize_grid` drops the cached
+    /// scrollback, which would throw a reader off their history.
+    fn has_grid_size(&self, cols: u16, rows: u16) -> bool {
+        use alacritty_terminal::grid::Dimensions;
+        self.term.columns() == cols as usize && self.term.screen_lines() == rows as usize
     }
 
     fn resize_grid(&mut self, cols: u16, rows: u16) {
@@ -377,6 +401,8 @@ pub fn ansi_to_iced(
 // SelectionState — tracks mouse drag selection within the canvas
 // ---------------------------------------------------------------------------
 
+type BoundsRequest = (String, (u16, u16), (u16, u16));
+
 #[derive(Default, Clone)]
 pub struct SelectionState {
     /// Anchor cell (col, row) where the drag started.
@@ -384,6 +410,11 @@ pub struct SelectionState {
     /// Current end cell while dragging.
     end: Option<(usize, usize)>,
     dragging: bool,
+    /// The (session, fit, grid) of the last resize this canvas asked for.
+    /// The same triple again means another view holds the pane's size, so it
+    /// is not re-sent on every event; a changed grid or fit asks once more,
+    /// and the session keeps one session's latch from muting the next.
+    last_request: Option<BoundsRequest>,
     /// Whether the cursor moved after the press (distinguishes click from drag).
     moved: bool,
     /// Whether the cell under the cursor is currently part of a clickable
@@ -476,6 +507,21 @@ impl SelectionState {
 // TerminalWidget — iced canvas Program
 // ---------------------------------------------------------------------------
 
+/// Smallest grid the canvas will ask the pty for; anything smaller is a
+/// transient layout (first frame, collapsing pane), not a real size.
+const MIN_GRID: (u16, u16) = (20, 4);
+
+/// The (cols, rows) that fit a canvas of the given pixel size, or `None`
+/// while the canvas is too small to be a real layout.
+pub fn grid_for_bounds(width: f32, height: f32, cell_w: f32, cell_h: f32) -> Option<(u16, u16)> {
+    if !(width.is_finite() && height.is_finite() && cell_w > 0.0 && cell_h > 0.0) {
+        return None;
+    }
+    let cols = (width / cell_w).floor().min(u16::MAX as f32) as u16;
+    let rows = (height / cell_h).floor().min(u16::MAX as f32) as u16;
+    (cols >= MIN_GRID.0 && rows >= MIN_GRID.1).then_some((cols, rows))
+}
+
 /// A view of a `TerminalState` that can be used as an iced Canvas widget.
 pub struct TerminalWidget<'a> {
     pub state:       &'a TerminalState,
@@ -565,12 +611,10 @@ impl<'a> TerminalWidget<'a> {
     }
 }
 
-impl<'a> iced::widget::canvas::Program<Message> for TerminalWidget<'a> {
-    type State = SelectionState;
-
-    fn update(
+impl<'a> TerminalWidget<'a> {
+    fn handle_event(
         &self,
-        state: &mut Self::State,
+        state: &mut SelectionState,
         event: iced::widget::canvas::Event,
         bounds: Rectangle,
         cursor: iced::mouse::Cursor,
@@ -763,6 +807,46 @@ impl<'a> iced::widget::canvas::Program<Message> for TerminalWidget<'a> {
         }
 
         (iced::widget::canvas::event::Status::Ignored, None)
+    }
+}
+
+/// Passes `fit` through once per `(session, fit, grid)`; a repeat is dropped.
+fn latch_bounds_request(
+    latch: &mut Option<BoundsRequest>,
+    session_id: &str,
+    fit: Option<(u16, u16)>,
+    grid: (u16, u16),
+) -> Option<(u16, u16)> {
+    let fit = fit?;
+    if latch.as_ref().is_some_and(|(sid, f, g)| sid == session_id && *f == fit && *g == grid) {
+        return None;
+    }
+    *latch = Some((session_id.to_string(), fit, grid));
+    Some(fit)
+}
+
+impl<'a> iced::widget::canvas::Program<Message> for TerminalWidget<'a> {
+    type State = SelectionState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: iced::widget::canvas::Event,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> (iced::widget::canvas::event::Status, Option<Message>) {
+        let (status, message) = self.handle_event(state, event, bounds, cursor);
+        if message.is_some() || status == iced::widget::canvas::event::Status::Captured {
+            return (status, message);
+        }
+        // The canvas's laid-out bounds are the only size that can't drift
+        // from the widget tree, so the grid follows them on every event.
+        let (cell_w, cell_h) = cell_size(self.font_size);
+        let grid = self.state.grid_size();
+        let fit = grid_for_bounds(bounds.width, bounds.height, cell_w, cell_h).filter(|fit| *fit != grid);
+        let fit = latch_bounds_request(&mut state.last_request, &self.session_id, fit, grid);
+        let message = fit.map(|(cols, rows)| Message::TerminalBounds { session_id: self.session_id.clone(), cols, rows });
+        (status, message)
     }
 
     fn draw(
@@ -1097,6 +1181,31 @@ pub fn extract_selection(
 mod tests {
     use super::*;
 
+    #[test]
+    fn bounds_latch_drops_a_repeat_but_not_another_session() {
+        let mut latch = None;
+        let (fit, grid) = ((214, 35), (257, 37));
+        assert_eq!(latch_bounds_request(&mut latch, "a", Some(fit), grid), Some(fit));
+        assert_eq!(latch_bounds_request(&mut latch, "a", Some(fit), grid), None);
+        assert_eq!(latch_bounds_request(&mut latch, "b", Some(fit), grid), Some(fit));
+        assert_eq!(latch_bounds_request(&mut latch, "a", Some(fit), (200, 30)), Some(fit));
+    }
+
+    #[test]
+    fn grid_for_bounds_floors_to_whole_cells() {
+        assert_eq!(grid_for_bounds(805.0, 400.0, 8.0, 16.0), Some((100, 25)));
+        assert_eq!(grid_for_bounds(807.9, 415.9, 8.0, 16.0), Some((100, 25)));
+    }
+
+    #[test]
+    fn grid_for_bounds_ignores_degenerate_layouts() {
+        assert_eq!(grid_for_bounds(0.0, 0.0, 8.0, 16.0), None);
+        assert_eq!(grid_for_bounds(100.0, 400.0, 8.0, 16.0), None, "12 cols is a collapsing pane");
+        assert_eq!(grid_for_bounds(800.0, 32.0, 8.0, 16.0), None);
+        assert_eq!(grid_for_bounds(f32::NAN, 400.0, 8.0, 16.0), None);
+        assert_eq!(grid_for_bounds(800.0, 400.0, 0.0, 16.0), None);
+    }
+
     /// Visible grid as text, one line per row, trailing blanks trimmed.
     fn grid_text(s: &TerminalState) -> String {
         use alacritty_terminal::index::{Column, Line};
@@ -1374,6 +1483,7 @@ mod tests {
         let s = TerminalState::new(80, 5, None);
         let mut widget = test_widget(&s);
         widget.focused = false;
+        let (cell_w, cell_h) = cell_size(widget.font_size);
         let mut sel = SelectionState::default();
         let (status, msg) = widget.update(
             &mut sel,
@@ -1385,11 +1495,45 @@ mod tests {
                 modifiers: iced::keyboard::Modifiers::empty(),
                 text: Some("c".into()),
             }),
-            Rectangle::new(iced::Point::ORIGIN, iced::Size::new(400.0, 100.0)),
+            Rectangle::new(iced::Point::ORIGIN, iced::Size::new(80.0 * cell_w, 5.0 * cell_h)),
             iced::mouse::Cursor::Unavailable,
         );
         assert_eq!(status, iced::widget::canvas::event::Status::Ignored);
         assert!(msg.is_none());
+    }
+
+    #[test]
+    fn an_unconsumed_event_reports_bounds_that_no_longer_fit_the_grid() {
+        use iced::widget::canvas::Program;
+        let s = TerminalState::new(80, 5, None);
+        let widget = test_widget(&s);
+        let (cell_w, cell_h) = cell_size(widget.font_size);
+        let mut sel = SelectionState::default();
+        let bounds = Rectangle::new(iced::Point::ORIGIN, iced::Size::new(60.5 * cell_w, 9.5 * cell_h));
+        let (status, msg) = widget.update(
+            &mut sel,
+            iced::widget::canvas::Event::Mouse(iced::mouse::Event::CursorMoved { position: iced::Point::ORIGIN }),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert_eq!(status, iced::widget::canvas::event::Status::Ignored);
+        assert!(matches!(msg, Some(Message::TerminalBounds { cols: 60, rows: 9, .. })), "{msg:?}");
+        let (_, again) = widget.update(
+            &mut sel,
+            iced::widget::canvas::Event::Mouse(iced::mouse::Event::CursorMoved { position: iced::Point::ORIGIN }),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(again.is_none(), "a size another client holds is not re-requested on every event");
+        let moved = TerminalState::new(70, 5, None);
+        let widget = test_widget(&moved);
+        let (_, after_estimate) = widget.update(
+            &mut sel,
+            iced::widget::canvas::Event::Mouse(iced::mouse::Event::CursorMoved { position: iced::Point::ORIGIN }),
+            bounds,
+            iced::mouse::Cursor::Unavailable,
+        );
+        assert!(matches!(after_estimate, Some(Message::TerminalBounds { cols: 60, rows: 9, .. })), "the grid moved, so ask again");
     }
 
     #[test]

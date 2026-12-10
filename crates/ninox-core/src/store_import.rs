@@ -33,6 +33,10 @@ pub const NOT_IMPORTED_TABLES: &[(&str, &str)] = &[
     ("fleet_lock",               "the source engine's leases"),
     ("harness_auth",             "transient login failures"),
     ("machine_health",           "probe cache"),
+    ("orchestrator_threads",     "rollup of cross-tree messages by the source's orchestrators; rebuilt from this store's own traffic"),
+    ("thread_messages",          "rollup of the source's cross-tree message texts, kept local to it"),
+    ("thread_topics",            "names for the source's threads"),
+    ("thread_backfill_done",     "marker that this store's thread rollup was backfilled once"),
     ("session_queue",            "queued spawns carry the source's NINOX_CONFIG/NINOX_BRAIN; reported, re-spawn them"),
     ("ghost_plans",              "proposals name the source's sessions and accepting one spawns here; propose again"),
     ("ghost_nodes",              "nodes of ghost_plans, which are left behind"),
@@ -40,11 +44,21 @@ pub const NOT_IMPORTED_TABLES: &[(&str, &str)] = &[
     ("pr_status_cache",          "a cache of GitHub state, refilled by the next sweep"),
     ("merge_finish_nudges",      "one-shot reminder bookkeeping; an imported merged worker may be reminded once more"),
     ("github_budget",            "the last GitHub rate-limit reading; the next sweep re-reads it"),
+    ("fleet_events",            "history of the source's sessions; ids and refs mean nothing here"),
     ("notifications",            "transient alerts of the old install, not worth carrying over"),
     ("workspace_disk_cache",     "measurements of the source's worktrees, re-measured by the next disk tick"),
     ("idle_prompts",             "the source's orchestrator prompt log; its cooldown names the source's sessions"),
+    ("session_tasks",           "a resumed session's own hooks re-mirror its task list on the next task-list call"),
     ("orchestrator_resets",      "auto reset-from-plan bookkeeping for the source's conversations; re-arms on its own"),
     ("reset_flow_markers",       "in-flight reset flows of the source; none survive a move"),
+    ("user_prompts",            "the anchor of a source's grants: typed text is only trusted where the hook recorded it"),
+    ("injected_prompts",        "short-lived injection records of the source's panes"),
+    ("grants",                  "a grant names the source's sessions and is only valid with its anchor; forward again"),
+    ("grant_renders",           "which of the source's grants its workers were shown; the grants are left behind"),
+    ("grant_confirmations",    "approvals spent on the source's grants, which are left behind"),
+    ("grant_asks",             "asks of the source's orchestrator hook, tied to its tool calls"),
+    ("grant_key",              "the source's tag key; a grant of the source is not valid here anyway"),
+    ("grant_uses",              "audit of the source's grants, which are left behind"),
     ("session_conversations",    "conversations retired by reset-from-plan; no older store has any, and the ids belong to the source's machine"),
 ];
 
@@ -318,6 +332,13 @@ impl Store {
             }
             Ok(report)
         })();
+        // Imported message_events reach the store through SQL, so the thread
+        // rollups are rebuilt from them once the import has committed.
+        if result.is_ok() && !opts.dry_run {
+            if let Err(e) = super::threads::rebuild(&conn) {
+                tracing::warn!("fleet import: thread rollup rebuild: {e}");
+            }
+        }
         // After a commit the import has happened: a cleanup failure must not
         // turn it into a reported failure (and invite a re-run).
         if let Err(e) = conn.execute_batch("DROP TABLE IF EXISTS temp.import_map; DROP TABLE IF EXISTS temp.import_prs; DETACH DATABASE src") {

@@ -572,11 +572,11 @@ mod tests {
         let brains = [
             HarvestBrain { name: "default".into(), is_local: true, rules: CombinedRules { brain: None, local_override: None } },
             HarvestBrain { name: "notes".into(), is_local: false, rules: CombinedRules { brain: None, local_override: None } },
-            HarvestBrain { name: "mlops".into(), is_local: false, rules: CombinedRules { brain: Some("MLOps only".into()), local_override: None } },
+            HarvestBrain { name: "team".into(), is_local: false, rules: CombinedRules { brain: Some("Team only".into()), local_override: None } },
         ];
         let prompt = build_harvest_prompt("s1", "diff --git a/x b/x\n+1\n", &brains);
         assert!(prompt.contains("brain `notes` (other brain with NO rules: never copy entries here)"), "{prompt}");
-        assert!(prompt.contains("brain `mlops` (other brain: only entries its rules fit)"));
+        assert!(prompt.contains("brain `team` (other brain: only entries its rules fit)"));
         assert!(prompt.contains("brain `default` (your local brain: every entry you write lands here automatically)"));
         assert!(prompt.contains("A brain with no rules is never a target"));
     }

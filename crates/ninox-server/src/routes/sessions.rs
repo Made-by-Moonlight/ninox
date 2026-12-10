@@ -7,7 +7,7 @@ use ninox_core::{
     types::{Session, SessionKindData},
 };
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub fn sessions_router(engine: Arc<Engine>) -> Router {
     Router::new()
         .route("/", get(list_sessions))
+        .route("/tasks", get(list_session_tasks))
         .route("/:id", axum::routing::delete(terminate_session))
         .route("/:id/diff", get(session_diff))
         .route("/:id/acp", post(create_acp_session))
@@ -26,11 +27,48 @@ pub fn sessions_router(engine: Arc<Engine>) -> Router {
         .with_state(engine)
 }
 
-async fn list_sessions(State(e): State<Arc<Engine>>) -> Result<Json<Vec<Session>>, StatusCode> {
+/// `?archived=true` lists the archived fleets' sessions instead of the active ones.
+#[derive(Deserialize, Default)]
+pub(crate) struct ArchivedQuery {
+    #[serde(default)]
+    pub archived: bool,
+}
+
+async fn list_sessions(State(e): State<Arc<Engine>>, Query(q): Query<ArchivedQuery>) -> Result<Json<Vec<Session>>, StatusCode> {
+    let hidden = e.store.archived_tree_ids().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     e.store
         .list_sessions()
-        .map(Json)
+        .map(|all| Json(all.into_iter().filter(|s| hidden.contains(&s.id) == q.archived).collect()))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+#[derive(Serialize)]
+struct SessionTasksView {
+    session_id: String,
+    tasks: Option<ninox_core::session_tasks::TaskList>,
+    status_line: ninox_core::status_line::StatusLine,
+}
+
+/// Every listed session's mirrored task list (null when it has none) with
+/// its status line, so a client doesn't re-derive the precedence.
+async fn list_session_tasks(State(e): State<Arc<Engine>>, Query(q): Query<ArchivedQuery>) -> Result<Json<Vec<SessionTasksView>>, StatusCode> {
+    let err = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let hidden = e.store.archived_tree_ids().map_err(err)?;
+    let mut tasks = e.store.all_session_tasks().map_err(err)?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+    let views = e
+        .store
+        .list_sessions()
+        .map_err(err)?
+        .into_iter()
+        .filter(|s| hidden.contains(&s.id) == q.archived)
+        .map(|s| {
+            let tasks = tasks.remove(&s.id);
+            let status_line = ninox_core::status_line::session_status_line(&s, tasks.as_ref(), now);
+            SessionTasksView { session_id: s.id, tasks, status_line }
+        })
+        .collect();
+    Ok(Json(views))
 }
 
 #[derive(Serialize)]
@@ -59,8 +97,7 @@ impl RemoteDiff for SshRemoteDiff {
 
 /// `Store`/`NotFound` keep today's bodyless error responses; `Remote` carries
 /// the specific SSH/git failure text so a caller can tell "no changes" apart
-/// from "the remote diff actually failed" — see resolved decision #4 of
-/// `docs/superpowers/specs/2026-10-05-remote-sessions-design.md`.
+/// from "the remote diff actually failed".
 enum DiffError {
     Store,
     NotFound,
@@ -296,6 +333,83 @@ done
             pid_log = pid_log.display(),
         );
         vec!["sh".to_string(), "-c".to_string(), script]
+    }
+
+    #[tokio::test]
+    async fn archived_fleets_are_hidden_from_the_lists_unless_asked_for() {
+        use ninox_core::types::Orchestrator;
+        let store = Arc::new(Store::open(tempdir().unwrap().keep().join("t.db")).unwrap());
+        let mk = |id: &str, orch: Option<&str>| Session {
+            id: id.into(), orchestrator_id: orch.map(str::to_string), name: id.into(),
+            repo: String::new(), status: SessionStatus::Terminated, agent_type: "claude-code".into(), cost_usd: 0.0,
+            started_at: 1, pr_number: None, pr_id: None, workspace_path: None,
+            pid: None, model: None, observed_model: None, context_tokens: None, brain_reads: Vec::new(), brain_write: None,
+            context_used_pct: None, context_total_tokens: None, context_window_size: None,
+            claude_session_id: None, summary: None, terminal_at: None, gate_status: None, merged_at: None,
+            activity: Default::default(), activity_note: None, activity_since: None,
+            machine_id: None, worker_type: None, success_criteria: Vec::new(), completion_outcome: None,
+            self_completed_at: None, cleanup_result: None, cleanup_at: None,
+        };
+        for o in ["live-o", "old-o"] {
+            store.upsert_orchestrator(&Orchestrator { id: o.into(), name: o.into(), created_at: 1 }).unwrap();
+            store.upsert_session(&mk(o, None)).unwrap();
+            store.upsert_session(&mk(&format!("{o}-w"), Some(o))).unwrap();
+        }
+        store.archive_orchestrator("old-o", 5).unwrap();
+        let engine = Engine::new(store);
+        let ids = |v: serde_json::Value| -> Vec<String> {
+            let mut ids: Vec<String> = v.as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect();
+            ids.sort();
+            ids
+        };
+        let get = |router: axum::Router, uri: &'static str| async move {
+            let res = router.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap()).await.unwrap();
+            let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let router = || sessions_router(engine.clone());
+        assert_eq!(ids(get(router(), "/").await), ["live-o", "live-o-w"]);
+        assert_eq!(ids(get(router(), "/?archived=true").await), ["old-o", "old-o-w"]);
+        let orchs = || crate::routes::orchestrators::orchestrators_router(engine.clone());
+        assert_eq!(ids(get(orchs(), "/").await), ["live-o"]);
+        assert_eq!(ids(get(orchs(), "/?archived=true").await), ["old-o"]);
+    }
+
+    #[tokio::test]
+    async fn session_tasks_lists_every_session_with_its_task_list_and_status_line() {
+        use ninox_core::session_tasks::{TaskItem, TaskList, TaskStatus};
+        let store = Arc::new(Store::open(tempdir().unwrap().keep().join("t.db")).unwrap());
+        for id in ["with-tasks", "without"] {
+            store.upsert_session(&Session {
+                id: id.into(), orchestrator_id: None, name: id.into(),
+                repo: String::new(), status: SessionStatus::Working, agent_type: "claude-code".into(), cost_usd: 0.0,
+                started_at: 1, pr_number: None, pr_id: None, workspace_path: None,
+                pid: None, model: None, observed_model: None, context_tokens: None, brain_reads: Vec::new(), brain_write: None,
+                context_used_pct: None, context_total_tokens: None, context_window_size: None,
+                claude_session_id: None, summary: None, terminal_at: None, gate_status: None, merged_at: None,
+                activity: Default::default(), activity_note: None, activity_since: None,
+                machine_id: None, worker_type: None, success_criteria: Vec::new(), completion_outcome: None,
+                self_completed_at: None, cleanup_result: None, cleanup_at: None,
+            }).unwrap();
+        }
+        let items = vec![
+            TaskItem { id: None, text: "done".into(), status: TaskStatus::Completed },
+            TaskItem { id: None, text: "doing".into(), status: TaskStatus::InProgress },
+        ];
+        store.update_session_tasks("with-tasks", |_| Some(TaskList::from_items(items, 7))).unwrap();
+        let engine = Engine::new(store);
+        let res = sessions_router(engine).oneshot(Request::builder().uri("/tasks").body(Body::empty()).unwrap()).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let by_id = |id: &str| v.as_array().unwrap().iter().find(|x| x["session_id"] == id).unwrap().clone();
+        let with = by_id("with-tasks");
+        assert_eq!(with["tasks"]["done"], 1);
+        assert_eq!(with["tasks"]["in_progress"], "doing");
+        assert_eq!(with["status_line"]["kind"], "step");
+        assert_eq!(with["status_line"]["text"], "step 2/2 · doing");
+        let without = by_id("without");
+        assert!(without["tasks"].is_null());
+        assert_eq!(without["status_line"]["kind"], "none");
     }
 
     #[tokio::test]
@@ -707,6 +821,7 @@ done
             ssh_target: ssh_target.into(),
             remote_session: "default".into(),
             enabled: true,
+            bootstrap: Default::default(),
         }
     }
 

@@ -1,7 +1,7 @@
 //! Persistent warning row shown when config.toml fails to parse — stays
 //! until the file is fixed and the app restarts (no live file-watching).
 //! No dismiss control: `App::config_warning` only clears on a fresh, valid
-//! load. See MLOPS-5457.
+//! load. See PROJ-5457.
 
 use iced::widget::{button, container, row, text, Space};
 use iced::{Alignment, Background, Border, Element, Length};

@@ -20,6 +20,20 @@ pub struct SyncToml {
     /// Seconds a freshness check stays valid. 0 = check every lookup.
     #[serde(default)]
     pub cache_ttl_secs: u64,
+    /// GitHub-wiki remotes only: publish a readable mirror of the brain
+    /// (flat pages, per-folder index pages, a generated `_Sidebar.md` block)
+    /// after each sync. On by default; `wiki_pages = false` opts this
+    /// machine out. See `brain_sync::wiki_mirror`.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub wiki_pages: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 impl SyncToml {
@@ -126,6 +140,7 @@ mod tests {
             endpoint: Some("https://minio.local:9000".into()),
             region: None,
             cache_ttl_secs: 30,
+            wiki_pages: true,
         }
     }
 
@@ -225,7 +240,7 @@ mod tests {
     #[test]
     fn ensure_sync_toml_never_overwrites_existing_marker() {
         let dir = tempdir().unwrap();
-        let existing = SyncToml { remote: "s3://original/x".into(), endpoint: None, region: None, cache_ttl_secs: 0 };
+        let existing = SyncToml { remote: "s3://original/x".into(), endpoint: None, region: None, cache_ttl_secs: 0, wiki_pages: true };
         existing.save(dir.path()).unwrap();
         let mut cfg = crate::AppConfig::default();
         cfg.brain.catalogues = vec![crate::config::CatalogueRef {
@@ -250,5 +265,15 @@ mod tests {
         let cfg = crate::AppConfig::default();
         ensure_sync_toml(&cfg, dir.path()).unwrap();
         assert!(SyncToml::load(dir.path()).unwrap().is_none());
+    }
+    #[test]
+    fn wiki_pages_defaults_on_and_an_opt_out_survives_save_and_load() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join(SYNC_TOML), "remote = \"https://github.com/o/r/wiki\"\n").unwrap();
+        assert!(SyncToml::load(dir.path()).unwrap().unwrap().wiki_pages, "absent key means on");
+        let off = SyncToml { wiki_pages: false, ..sample() };
+        off.save(dir.path()).unwrap();
+        assert!(!SyncToml::load(dir.path()).unwrap().unwrap().wiki_pages);
+        assert!(!std::fs::read_to_string(dir.path().join(SYNC_TOML)).unwrap().is_empty());
     }
 }

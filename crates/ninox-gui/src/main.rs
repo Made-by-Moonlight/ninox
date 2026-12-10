@@ -26,6 +26,9 @@ use ninox_ui_shared::cli::{bootstrap, dispatch, exit_wrong_ui, DaemonOutcome, Ui
 // `run_with` runs and tears down iced's own runtime on a `block_on`-free
 // stack.
 fn main() -> anyhow::Result<()> {
+    // First, while still single-threaded: it edits the process environment.
+    ninox_core::util::ensure_gui_path();
+
     gui_log::init();
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
@@ -120,7 +123,7 @@ mod tests {
     }
 
     // iced_winit drives its subscriptions/tasks with its own internal
-    // current-thread tokio runtime (see the crash backtrace in MLOPS-5475:
+    // current-thread tokio runtime (see the crash backtrace in PROJ-5475:
     // `CachedParkThread::block_on`, not the multi-thread scheduler) — build
     // the same flavor here so these tests exercise the actual failure mode
     // rather than the unrelated "nested block_on" guard multi-thread

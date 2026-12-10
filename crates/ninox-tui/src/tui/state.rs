@@ -100,6 +100,14 @@ impl Need {
     }
 }
 
+/// A click on a worker's status line acts as a click on its row.
+fn status_as_session(it: &SideItem) -> SideItem {
+    match it {
+        SideItem::Status(row) => SideItem::Session { row: *row, pinned: false },
+        other => other.clone(),
+    }
+}
+
 /// One line of the sidebar. Built by `TuiState::sidebar_items`, laid out
 /// once per frame, and shared by drawing and mouse hit-testing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,10 +117,18 @@ pub enum SideItem {
     /// A session (`rows[row]`); `pinned` is its copy under "Needs you".
     /// An orchestrator's own row is its group's header.
     Session { row: usize, pinned: bool },
+    /// The dimmed status line under a live worker's row (`rows[row]`); it
+    /// selects that row when clicked and is never a keyboard stop.
+    Status(usize),
     /// Header for a group whose orchestrator has no session row.
     Group(String),
     /// "+n more" under a "Needs you" list cut short by the sidebar height.
     More(usize),
+    /// A machine's heading, shown only once a remote session exists; `None`
+    /// is this machine.
+    Machine(Option<String>),
+    /// A group's finished workers folded into one row (`f` on the Fleet tab).
+    Folded { group: Option<String>, done: usize, stopped: usize },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,8 +144,21 @@ pub enum Backend {
     Legacy,
 }
 
+/// One archived fleet as the Archived view summarises it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchivedInfo {
+    pub archived_at: i64,
+    pub workers:     usize,
+    pub summary:     Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Pending {
+    /// Archive an orchestrator's whole fleet. `stop` when live sessions have
+    /// to be stopped first; `detail` is the plan's one-line summary.
+    Archive { id: String, stop: bool, detail: String },
+    /// Unarchive a fleet and relaunch its orchestrator.
+    Revive(String),
     Kill(String),
     /// Delete an ended session's record and worktree.
     Remove(String),
@@ -348,6 +377,10 @@ pub struct TuiState {
     pub rows: Vec<Row>,
     /// Header counter, e.g. "6/6 workers running locally · 3 orchestrators · 2 queued".
     pub limits_headline: String,
+    /// `H`: the Fleet tab lists archived fleets (read-only) instead of the active ones.
+    pub show_archived: bool,
+    /// Orchestrator id → what the Archived view shows on its island box.
+    pub archived_info: HashMap<String, ArchivedInfo>,
     pub selected: usize,
     /// The cursor is on `selected`'s pinned copy under "Needs you" rather
     /// than its place in the tree; j/k walk the pinned block then the tree.
@@ -374,7 +407,7 @@ pub struct TuiState {
     /// and `Store::machine_health()` (the latter was already read every
     /// tick for `build_rows`; this adds one `AppConfig::load()` per tick).
     pub remote_rows: Vec<super::remotes::RemoteRow>,
-    /// The Remotes tab's `W` panel (MLOPS-5418): leftover agent worktrees.
+    /// The Remotes tab's `W` panel: leftover agent worktrees.
     /// `workspace_rows` is only recomputed while the panel is open — unlike
     /// `remote_rows`, building it shells out to `git` per worktree, real
     /// cost not worth paying on every `refresh()` tick while the panel is
@@ -387,9 +420,13 @@ pub struct TuiState {
     pub panes: HashMap<String, PaneInfo>,
     pub views: HashMap<String, PaneView>,
     pub pr_watches: Vec<PrWatch>,
+    /// Each session's mirrored task list, for the Fleet islands' status line.
+    pub session_tasks: HashMap<String, ninox_core::session_tasks::TaskList>,
     /// `brain_set::session_brains_line` per session id, recomputed each
     /// refresh — the view never sees `AppConfig`.
     pub brain_lines: std::collections::HashMap<String, String>,
+    /// Every grant, for the inspector's read-only Grants section.
+    pub grants: Vec<ninox_core::grants_view::GrantRow>,
     /// How many `pr_watches` had no matching session the last time `refresh`
     /// checked — a watch registered via `ninox open --pr` for a PR no known
     /// session owns. With the PR list removed, there is no per-node home
@@ -469,7 +506,7 @@ pub struct TuiState {
     /// Set once at startup when `config.toml` fails to parse — unlike
     /// `notice`/`deferred_notice`, this never expires: it stays in the
     /// footer (taking priority over both) until the file is fixed and the
-    /// TUI restarts. See MLOPS-5457.
+    /// TUI restarts. See PROJ-5457.
     pub config_warning: Option<String>,
     /// Every open `ninox user-request` fleet-wide; refreshed each tick
     /// regardless of which tab is on screen, since the footer badge needs
@@ -545,6 +582,8 @@ impl Default for TuiState {
             reset_cfg: Default::default(),
             rows: Vec::new(),
             limits_headline: String::new(),
+            show_archived: false,
+            archived_info: HashMap::new(),
             selected: 0,
             selected_pinned: false,
             view: View::Fleet,
@@ -569,7 +608,9 @@ impl Default for TuiState {
             panes: HashMap::new(),
             views: HashMap::new(),
             pr_watches: Vec::new(),
+            session_tasks: HashMap::new(),
             brain_lines: Default::default(),
+            grants: Vec::new(),
             orphan_watch_count: 0,
             msg_counts: HashMap::new(),
             msg_seen: HashMap::new(),
@@ -625,6 +666,12 @@ impl Default for TuiState {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     None,
+    /// Reload the fleet rows now (the archived toggle changed what they are).
+    Refresh,
+    /// Read the archive plan for this orchestrator, then ask to confirm.
+    ArchiveStart(String),
+    Archive { id: String, stop: bool },
+    Revive(String),
     /// Declined the restore prompt: clear the engine's pending-restore flag.
     DismissRestore,
     Quit,
@@ -1122,42 +1169,120 @@ impl TuiState {
         v.into_iter().map(|(_, i)| i).collect()
     }
 
-    /// The fleet tree: orchestrator groups (workers hidden when folded),
-    /// then standalone sessions under their own heading.
+    /// Whether a group's finished workers show inline (the Fleet tab's `f`
+    /// fold, per island; `None` is a session outside any group).
+    pub fn group_fold_expanded(&self, group: Option<&str>) -> bool {
+        match group {
+            Some(g) => {
+                let key = ninox_overview::nav::owning_island(&self.fleet.islands, g)
+                    .unwrap_or_else(|| ninox_overview::islands::IslandKey::Root(g.to_string()));
+                self.fleet.island_fold_expanded(&key)
+            }
+            None => self.fleet.fold_expanded,
+        }
+    }
+
+    /// Flips a group's finished-worker fold.
+    pub fn toggle_group_fold(&mut self, group: &str) {
+        let key = ninox_overview::nav::owning_island(&self.fleet.islands, group)
+            .unwrap_or_else(|| ninox_overview::islands::IslandKey::Root(group.to_string()));
+        self.fleet.toggle_island_fold(&key);
+        self.keep_selection_visible();
+    }
+
+    /// After a fold hides the selected finished worker, the group's
+    /// orchestrator takes the selection (as `toggle_collapse` does).
+    pub fn keep_selection_visible(&mut self) {
+        if self.cursor_pinned() || self.nav_rows().contains(&self.selected) {
+            return;
+        }
+        let Some(g) = self.selected_row().and_then(|r| r.group.clone()) else { return };
+        if let Some(i) = self.rows.iter().position(|r| r.is_orchestrator && r.group.as_deref() == Some(g.as_str())) {
+            self.selected = i;
+            self.selected_pinned = false;
+            self.sync_fleet_selection();
+        }
+    }
+
+    /// The fleet tree: orchestrator groups (workers hidden when the group is
+    /// collapsed, finished ones folded into one row when its fold is on),
+    /// grouped by machine once a remote is present, then standalone
+    /// sessions under their own heading.
     pub fn sidebar_items(&self) -> Vec<SideItem> {
+        fn gap(out: &mut Vec<SideItem>) {
+            if !matches!(out.last(), None | Some(SideItem::Machine(_)) | Some(SideItem::Gap)) {
+                out.push(SideItem::Gap);
+            }
+        }
+        fn flush(out: &mut Vec<SideItem>, group: Option<&str>, done: usize, stopped: usize) {
+            if done + stopped > 0 {
+                out.push(SideItem::Folded { group: group.map(str::to_string), done, stopped });
+            }
+        }
         let mut out = Vec::new();
         let mut group: Option<&str> = None;
         let mut standalone = false;
+        let mut machine: Option<Option<&str>> = None;
+        let (mut done, mut stopped) = (0usize, 0usize);
         let any_group = self.rows.iter().any(|r| r.group.is_some());
+        let any_remote = self.rows.iter().any(|r| r.machine_health.is_some());
         for (i, r) in self.rows.iter().enumerate() {
+            let m = r.session.machine_id.as_deref();
+            if any_remote && machine != Some(m) {
+                flush(&mut out, group, done, stopped);
+                (done, stopped) = (0, 0);
+                gap(&mut out);
+                out.push(SideItem::Machine(m.map(str::to_string)));
+                machine = Some(m);
+                group = None;
+                standalone = false;
+            }
             match r.group.as_deref() {
                 Some(g) => {
                     if group != Some(g) {
-                        if !out.is_empty() {
-                            out.push(SideItem::Gap);
-                        }
+                        flush(&mut out, group, done, stopped);
+                        (done, stopped) = (0, 0);
+                        gap(&mut out);
                         if !r.is_orchestrator {
                             out.push(SideItem::Group(g.to_string()));
                         }
                         group = Some(g);
                     }
-                    if r.is_orchestrator || !self.collapsed.contains(g) {
+                    if r.is_orchestrator {
                         out.push(SideItem::Session { row: i, pinned: false });
+                    } else if !self.collapsed.contains(g) {
+                        let finished = matches!(r.session.status, SessionStatus::Done | SessionStatus::Terminated);
+                        if finished && !self.group_fold_expanded(Some(g)) {
+                            if r.session.status == SessionStatus::Done {
+                                done += 1;
+                            } else {
+                                stopped += 1;
+                            }
+                        } else {
+                            out.push(SideItem::Session { row: i, pinned: false });
+                            if !finished && !r.session.status.is_terminal() {
+                                out.push(SideItem::Status(i));
+                            }
+                        }
                     }
                 }
                 None => {
+                    flush(&mut out, group, done, stopped);
+                    (done, stopped) = (0, 0);
                     if !standalone && any_group {
-                        if !out.is_empty() {
-                            out.push(SideItem::Gap);
-                        }
+                        gap(&mut out);
                         out.push(SideItem::Heading(Section::Standalone));
                     }
                     standalone = true;
                     group = None;
                     out.push(SideItem::Session { row: i, pinned: false });
+                    if !r.session.status.is_terminal() {
+                        out.push(SideItem::Status(i));
+                    }
                 }
             }
         }
+        flush(&mut out, group, done, stopped);
         out
     }
 
@@ -1243,8 +1368,19 @@ impl TuiState {
 
     /// Unfold the group hiding `rows[idx]`, so a selection is never invisible.
     fn reveal(&mut self, idx: usize) {
-        if let Some(g) = self.rows.get(idx).filter(|r| !r.is_orchestrator).and_then(|r| r.group.clone()) {
-            self.collapsed.remove(&g);
+        let Some((g, finished)) = self
+            .rows
+            .get(idx)
+            .filter(|r| !r.is_orchestrator)
+            .and_then(|r| Some((r.group.clone()?, matches!(r.session.status, SessionStatus::Done | SessionStatus::Terminated))))
+        else {
+            return;
+        };
+        self.collapsed.remove(&g);
+        if finished && !self.group_fold_expanded(Some(&g)) {
+            let key = ninox_overview::nav::owning_island(&self.fleet.islands, &g)
+                .unwrap_or_else(|| ninox_overview::islands::IslandKey::Root(g.clone()));
+            self.fleet.toggle_island_fold(&key);
         }
     }
 
@@ -1534,6 +1670,10 @@ impl TuiState {
     }
 
     fn resume_selected(&mut self) -> Action {
+        if self.show_archived {
+            self.notify(Level::Info, "archived fleets are read-only — Z revives".to_string());
+            return Action::None;
+        }
         let Some(r) = self.selected_row() else { return Action::None };
         let (id, name) = (r.id().to_string(), r.session.name.clone());
         if !super::report::shows_report(self, r) {
@@ -1615,6 +1755,14 @@ impl TuiState {
         let name = |id: &str| self.rows.iter().find(|r| r.id() == id).map(|r| r.session.name.clone()).unwrap_or_else(|| id.to_string());
         let plural = |n: usize| if n == 1 { "" } else { "s" };
         match pending {
+            Pending::Archive { id, stop, detail } => (
+                format!("{} {}?", if *stop { "Stop and archive" } else { "Archive" }, name(id)),
+                detail.clone(),
+            ),
+            Pending::Revive(id) => (
+                format!("Revive {}?", name(id)),
+                "unarchives it and relaunches the orchestrator, resuming its conversation where the harness supports it; workers stay stopped".into(),
+            ),
             Pending::Kill(id) if self.is_orchestrator_id(id) => {
                 (format!("Kill orchestrator {}?", name(id)), "stops the orchestrator; its workers keep running".into())
             }
@@ -1968,6 +2116,32 @@ fn report_key(st: &mut TuiState, key: KeyEvent) -> Action {
 
 /// Prefix commands; also what bare keys mean while the sidebar has focus.
 fn command(st: &mut TuiState, key: KeyEvent) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('H') if !ctrl => {
+            st.show_archived = !st.show_archived;
+            let msg = if st.show_archived { "archived fleets (read-only) — H to return, Z to revive" } else { "active fleets" };
+            st.notify(Level::Info, msg);
+            return Action::Refresh;
+        }
+        KeyCode::Char('Z') if !ctrl => {
+            let Some(orch) = st.selected_row().and_then(|r| r.group.clone()) else {
+                st.notify(Level::Info, "select a fleet first");
+                return Action::None;
+            };
+            if st.show_archived {
+                st.modal = Some(Modal::Confirm(Pending::Revive(orch)));
+                return Action::None;
+            }
+            return Action::ArchiveStart(orch);
+        }
+        // An archived fleet is read-only: navigate, read transcripts, revive, or delete.
+        KeyCode::Char('x' | 'F' | 'r' | 't' | 'P' | 'R' | 'n') if st.show_archived => {
+            st.notify(Level::Info, "archived fleets are read-only — Z revives this one");
+            return Action::None;
+        }
+        _ => {}
+    }
     match key.code {
         KeyCode::Char('d') | KeyCode::Char('q') => return Action::Quit,
         KeyCode::Char('h') | KeyCode::Left => {
@@ -2345,11 +2519,15 @@ fn fleet_key(st: &mut TuiState, key: KeyEvent) -> Option<Action> {
         }
         KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             st.fleet.toggle_fold_all();
+            st.keep_selection_visible();
             Some(Action::None)
         }
         KeyCode::Char('f') => {
             match st.focused_island() {
-                Some(k) => st.fleet.toggle_island_fold(&k),
+                Some(k) => {
+                    st.fleet.toggle_island_fold(&k);
+                    st.keep_selection_visible();
+                }
                 None => st.notify(Level::Info, "select an island to fold — ctrl+f folds them all"),
             }
             Some(Action::None)
@@ -3134,6 +3312,8 @@ fn enter_setting_fields(st: &mut TuiState) {
 
 fn confirmed(pending: Pending) -> Action {
     match pending {
+        Pending::Archive { id, stop, .. } => Action::Archive { id, stop },
+        Pending::Revive(id) => Action::Revive(id),
         Pending::Kill(id) => Action::Kill(id),
         Pending::Remove(id) => Action::Remove(id),
         Pending::Reap(id) => Action::Reap(id),
@@ -3587,7 +3767,11 @@ pub fn handle_mouse(st: &mut TuiState, ev: MouseEvent) -> Action {
     match st.view {
         View::Brain => return brain_mouse(st, &ev, &lay, wheel),
         View::WorkerTypes => return worker_types_mouse(st, &ev, &lay, wheel),
-        View::Fleet if !matches!(st.focus, Focus::Pane | Focus::Inspector) => return fleet_mouse(st, &ev, &lay, wheel, double),
+        View::Fleet
+            if !matches!(st.focus, Focus::Pane | Focus::Inspector) && !lay.sidebar.is_some_and(|r| contains(r, x, y)) =>
+        {
+            return fleet_mouse(st, &ev, &lay, wheel, double)
+        }
         // No dedicated mouse handler yet (keyboard-only, same as its
         // predecessor `View::Graph` returning `Action::None` here).
         View::UserRequests | View::Idle => return Action::None,
@@ -3611,8 +3795,8 @@ pub fn handle_mouse(st: &mut TuiState, ev: MouseEvent) -> Action {
                     (_, Some(l)) if contains(l, x, y) => lay.sidebar_items.get(lay.sidebar_offset + (y - l.y) as usize),
                     _ => None,
                 };
+                let hit = hit.map(status_as_session);
                 if let Some(SideItem::Session { row, pinned }) = hit {
-                    let (row, pinned) = (*row, *pinned);
                     st.select(row);
                     st.selected_pinned = pinned;
                     st.ask_remove_or_kill();
@@ -3626,9 +3810,9 @@ pub fn handle_mouse(st: &mut TuiState, ev: MouseEvent) -> Action {
                     }
                     _ => None,
                 };
+                let hit = hit.map(|(it, a)| (status_as_session(it), a));
                 match hit {
                     Some((SideItem::Session { row, pinned }, area)) => {
-                        let (row, pinned) = (*row, *pinned);
                         let Some(r) = st.rows.get(row) else { return Action::None };
                         // The chevron cell of a group header folds it.
                         if r.is_orchestrator && x < area.x + super::layout::CHEVRON_W {
@@ -3639,6 +3823,9 @@ pub fn handle_mouse(st: &mut TuiState, ev: MouseEvent) -> Action {
                         let same = row == st.selected;
                         st.select(row);
                         st.selected_pinned = pinned;
+                        if st.view == View::Fleet {
+                            st.fleet.main_focus = FleetFocus::Tree;
+                        }
                         if double && same {
                             return st.open_selected();
                         }
@@ -3654,10 +3841,13 @@ pub fn handle_mouse(st: &mut TuiState, ev: MouseEvent) -> Action {
                         // space — is a "look at the sidebar" gesture rather
                         // than a row reselect, so this does return focus
                         // there.
-                        st.focus = Focus::Sidebar;
-                        if let Some((SideItem::Group(g), _)) = other {
-                            let g = g.clone();
-                            st.toggle_collapse(&g);
+                        if !matches!(other, Some((SideItem::Folded { .. } | SideItem::Machine(_), _))) {
+                            st.focus = Focus::Sidebar;
+                        }
+                        match other {
+                            Some((SideItem::Group(g), _)) => st.toggle_collapse(&g),
+                            Some((SideItem::Folded { group: Some(g), .. }, _)) => st.toggle_group_fold(&g),
+                            _ => {}
                         }
                     }
                 }
@@ -4432,14 +4622,14 @@ mod tests {
         st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
         let k1 = ninox_overview::islands::IslandKey::Root("o1".into());
         let k2 = ninox_overview::islands::IslandKey::Root("o2".into());
-        assert!(!st.fleet.fold_expanded, "folded is the default, matching TUIAtScale.dc.html");
+        assert!(st.fleet.fold_expanded, "expanded is the default, matching the agent sidebar");
         st.fleet.nav.selected_island = Some(k1.clone());
         handle_key(&mut st, key('f'));
-        assert!(st.fleet.island_fold_expanded(&k1) && !st.fleet.island_fold_expanded(&k2), "only the focused island");
+        assert!(!st.fleet.island_fold_expanded(&k1) && st.fleet.island_fold_expanded(&k2), "only the focused island");
         handle_key(&mut st, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
-        assert!(st.fleet.island_fold_expanded(&k1) && st.fleet.island_fold_expanded(&k2), "every island, to the same state");
+        assert!(!st.fleet.island_fold_expanded(&k1) && !st.fleet.island_fold_expanded(&k2), "every island, to the same state");
         handle_key(&mut st, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
-        assert!(!st.fleet.island_fold_expanded(&k1) && !st.fleet.island_fold_expanded(&k2));
+        assert!(st.fleet.island_fold_expanded(&k1) && st.fleet.island_fold_expanded(&k2));
     }
 
     #[test]
@@ -5509,6 +5699,37 @@ mod tests {
         st.rows[0].session.status = SessionStatus::Terminated;
         let (q, _) = st.confirm_text(&Pending::RestartAll);
         assert_eq!(q, "Restart all 2 live agents?");
+    }
+
+    #[test]
+    fn h_toggles_the_archived_view_and_z_picks_archive_or_revive() {
+        let mut st = state_with_rows(2);
+        st.rows[0].group = Some("orch-a".into());
+        st.selected = 0;
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT);
+
+        assert!(!st.show_archived);
+        assert!(matches!(handle_key(&mut st, key('H')), Action::Refresh));
+        assert!(st.show_archived);
+
+        handle_key(&mut st, key('Z'));
+        assert!(matches!(st.modal, Some(Modal::Confirm(Pending::Revive(ref id))) if id == "orch-a"));
+        st.modal = None;
+
+        handle_key(&mut st, key('H'));
+        assert!(!st.show_archived);
+        assert!(matches!(handle_key(&mut st, key('Z')), Action::ArchiveStart(ref id) if id == "orch-a"));
+    }
+
+    #[test]
+    fn archived_fleets_ignore_keys_that_would_change_a_session() {
+        let mut st = state_with_rows(1);
+        st.show_archived = true;
+        for c in ['x', 'F', 'r', 't', 'P', 'R', 'n'] {
+            let action = handle_key(&mut st, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            assert!(matches!(action, Action::None), "{c} must not act on an archived fleet");
+            assert!(st.modal.is_none(), "{c} opened a modal");
+        }
     }
 
     #[test]
@@ -6789,9 +7010,14 @@ mod tests {
         st.layout.pane = Some(Rect::new(20, 1, 60, 20));
         st.layout.pane_inner = Some(Rect::new(21, 2, 58, 18));
         let click = |x, y| MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y, modifiers: KeyModifiers::NONE };
-        handle_mouse(&mut st, click(3, 3));
+        // Each row is followed by its status line: items are s0, status, s1, status, ...
+        handle_mouse(&mut st, click(3, 4));
         assert_eq!(st.selected, 1);
         assert_eq!(st.focus, Focus::Pane, "clicking a row doesn't by itself reset focus off the pane");
+        st.select(0);
+        handle_mouse(&mut st, click(3, 5));
+        assert_eq!(st.selected, 1, "clicking a row's status line selects that row");
+        assert_eq!(st.focus, Focus::Pane);
         assert_eq!(handle_mouse(&mut st, click(30, 5)), Action::None);
         assert_eq!(st.focus, Focus::Pane);
 
@@ -7201,7 +7427,7 @@ mod tests {
         use crate::tui::brain::{Grouping, GraphScope};
         let mut st = brain_state(Grouping::Tag);
         st.brain.entries[0].repos = vec!["ninox".to_string()]; // ptyd
-        st.brain.entries[2].repos = vec!["bellhop".to_string()]; // socket
+        st.brain.entries[2].repos = vec!["widgets".to_string()]; // socket
         handle_key(&mut st, code(KeyCode::Tab));
         handle_key(&mut st, key('s'));
         assert_eq!(st.brain.graph_scope, GraphScope::Clusters);
@@ -7325,13 +7551,14 @@ mod tests {
         assert_eq!(st.modal, Some(Modal::Confirm(Pending::Kill("o".into()))));
         st.modal = None;
 
-        let right = mouse(MouseEventKind::Down(MouseButton::Right), list.x + 3, list.y + 2);
+        // Items: o, w0, w0's status, w1.
+        let right = mouse(MouseEventKind::Down(MouseButton::Right), list.x + 3, list.y + 3);
         handle_mouse(&mut st, right);
         assert_eq!(st.selected_id().as_deref(), Some("w1"));
         assert_eq!(st.modal, Some(Modal::Confirm(Pending::Kill("w1".into()))));
         st.modal = None;
         st.layout = crate::tui::layout::compute(Rect::new(0, 0, 120, 30), &st);
-        assert_eq!(st.layout.sidebar_close.unwrap().y, list.y + 2, "follows the selection");
+        assert_eq!(st.layout.sidebar_close.unwrap().y, list.y + 3, "follows the selection");
     }
 
     fn worker_types_state() -> TuiState {
@@ -7596,15 +7823,15 @@ mod tests {
     fn sources_keys_move_show_details_and_sync() {
         let mut st = sources_state();
         handle_key(&mut st, key('j'));
-        assert_eq!(st.brain.sources.selected().unwrap().name, "team-mlops");
+        assert_eq!(st.brain.sources.selected().unwrap().name, "team-brain");
         handle_key(&mut st, code(KeyCode::Enter));
         assert!(st.brain.sources.detail);
         handle_key(&mut st, code(KeyCode::Esc));
         assert!(!st.brain.sources.detail && st.brain.sources.open, "esc closes the details first");
-        assert_eq!(handle_key(&mut st, key('s')), Action::SyncBrainSources(vec!["team-mlops".into()]));
+        assert_eq!(handle_key(&mut st, key('s')), Action::SyncBrainSources(vec!["team-brain".into()]));
         assert_eq!(
             handle_key(&mut st, key('S')),
-            Action::SyncBrainSources(vec!["default".into(), "team-mlops".into(), "research-archive".into()])
+            Action::SyncBrainSources(vec!["default".into(), "team-brain".into(), "research-archive".into()])
         );
         handle_key(&mut st, key('G'));
         assert_eq!(st.brain.sources.selected().unwrap().name, "research-archive");
@@ -7616,16 +7843,16 @@ mod tests {
     fn sources_keys_toggle_edit_and_remove_with_a_confirm() {
         let mut st = sources_state();
         handle_key(&mut st, key('j'));
-        assert_eq!(handle_key(&mut st, key('t')), Action::ToggleBrainSource("team-mlops".into()));
+        assert_eq!(handle_key(&mut st, key('t')), Action::ToggleBrainSource("team-brain".into()));
         handle_key(&mut st, key('e'));
-        assert!(matches!(&st.modal, Some(Modal::SourceForm(f)) if f.form.editing.as_deref() == Some("team-mlops")));
+        assert!(matches!(&st.modal, Some(Modal::SourceForm(f)) if f.form.editing.as_deref() == Some("team-brain")));
         assert_eq!(handle_key(&mut st, code(KeyCode::Esc)), Action::None);
         assert_eq!(st.modal, None);
         handle_key(&mut st, key('d'));
-        assert_eq!(st.modal, Some(Modal::Confirm(Pending::RemoveBrainSource("team-mlops".into()))));
+        assert_eq!(st.modal, Some(Modal::Confirm(Pending::RemoveBrainSource("team-brain".into()))));
         assert_eq!(handle_key(&mut st, key('n')), Action::None);
         handle_key(&mut st, key('d'));
-        assert_eq!(handle_key(&mut st, key('y')), Action::RemoveBrainSource("team-mlops".into()));
+        assert_eq!(handle_key(&mut st, key('y')), Action::RemoveBrainSource("team-brain".into()));
     }
 
     #[test]
@@ -7647,7 +7874,7 @@ mod tests {
         assert!(matches!(&st.modal, Some(Modal::SourceForm(f)) if f.form.editing.is_none()));
         assert_eq!(handle_key(&mut st, code(KeyCode::Enter)), Action::None);
         assert!(matches!(&st.modal, Some(Modal::SourceForm(f)) if f.form.error.is_some()), "an invalid form stays open with its error");
-        for c in "team-mlops".chars() {
+        for c in "team-brain".chars() {
             handle_key(&mut st, key(c));
         }
         handle_key(&mut st, code(KeyCode::Tab));
@@ -7661,7 +7888,7 @@ mod tests {
         handle_key(&mut st, key('2'));
         match handle_key(&mut st, code(KeyCode::Enter)) {
             Action::SaveBrainSource(form) => {
-                assert_eq!(form.name, "team-mlops2");
+                assert_eq!(form.name, "team-brain2");
                 assert_eq!(form.location, "/tmp/t");
             }
             other => panic!("expected a save, got {other:?}"),

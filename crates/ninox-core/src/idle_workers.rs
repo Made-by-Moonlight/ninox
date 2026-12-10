@@ -329,6 +329,7 @@ impl PromptOutcome {
                     DeliveryStatus::Delivered => format!("delivered via {}", receipt.mechanism.unwrap_or("unknown")),
                     DeliveryStatus::Queued { .. } => "queued until it starts".to_string(),
                     DeliveryStatus::Unreachable { .. } => "queued, target unreachable (retrying)".to_string(),
+                    DeliveryStatus::Suppressed { .. } => "not delivered (fleet archived)".to_string(),
                 };
                 let id = receipt.message_id.map(|i| format!(" (message {i})")).unwrap_or_default();
                 format!("{orchestrator_id}: prompted about {workers} worker(s) — {how}{id}")

@@ -38,6 +38,11 @@ pub struct SpawnForm {
     /// Standalone kind only — user-supplied workspace path (tilde-expanded
     /// at confirm time). Required to confirm a standalone spawn.
     pub workspace:     String,
+    /// Presets and recent folders offered as chips under the field.
+    pub choices:       ninox_core::spawn_workspaces::SpawnChoices,
+    /// `workspace` still holds the untouched default prefill, so switching
+    /// to an orchestrator may clear it.
+    pub workspace_prefilled: bool,
     /// Selected harness name (one of the registry's enabled harnesses).
     pub harness:       String,
     /// Model chosen in the picker. `None` = harness default.
@@ -70,6 +75,8 @@ impl Default for SpawnForm {
             kind:          SpawnKind::default(),
             name:          String::new(),
             workspace:     String::new(),
+            choices:       Default::default(),
+            workspace_prefilled: false,
             harness:       "claude-code".to_string(),
             model:         None,
             custom_model:  None,
@@ -84,6 +91,30 @@ impl Default for SpawnForm {
 }
 
 impl SpawnForm {
+    /// Switching kind prefills the default workspace for a standalone
+    /// session and takes back a prefill an orchestrator must not inherit.
+    pub fn set_kind(&mut self, kind: SpawnKind) {
+        self.kind = kind;
+        match kind {
+            SpawnKind::Standalone if self.workspace.trim().is_empty() => {
+                if let Some(default) = &self.choices.default {
+                    self.workspace = default.clone();
+                    self.workspace_prefilled = true;
+                }
+            }
+            SpawnKind::Orchestrator if self.workspace_prefilled => {
+                self.workspace.clear();
+                self.workspace_prefilled = false;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_workspace(&mut self, value: String) {
+        self.workspace = value;
+        self.workspace_prefilled = false;
+    }
+
     /// A blank custom field falls back to the picker's own selection.
     fn picked_model(&self) -> Option<String> {
         self.custom_model.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string)
@@ -234,6 +265,18 @@ fn pill<'a>(label: String, selected: bool, on_press: Message) -> Element<'a, Mes
         .into()
 }
 
+const CHIP_MAX_CHARS: usize = 34;
+
+/// A folder chip's text: the full path, or its tail when it would not fit.
+fn chip_label(path: &str) -> String {
+    let n = path.chars().count();
+    if n <= CHIP_MAX_CHARS {
+        return path.to_string();
+    }
+    let tail: String = path.chars().skip(n - (CHIP_MAX_CHARS - 1)).collect();
+    format!("…{tail}")
+}
+
 pub fn spawn_modal<'a>(state: &'a App, form: &'a SpawnForm) -> Element<'a, Message> {
     let can_submit = !form.name.trim().is_empty()
         && (form.kind == SpawnKind::Orchestrator || !form.workspace.trim().is_empty());
@@ -311,6 +354,17 @@ pub fn spawn_modal<'a>(state: &'a App, form: &'a SpawnForm) -> Element<'a, Messa
             );
         }
         let mut col = column![field_label(if standalone { "Workspace" } else { "Workspace folder" }), Space::new(0, 6), line];
+        for (label, paths) in [("Presets", &form.choices.presets), ("Recent", &form.choices.recents)] {
+            if paths.is_empty() {
+                continue;
+            }
+            let chips = row(paths.iter().map(|p| {
+                pill(chip_label(p), form.workspace == *p, Message::SpawnFormWorkspace(p.clone()))
+            }))
+            .spacing(6)
+            .wrap();
+            col = col.push(Space::new(0, 8)).push(field_label(label)).push(Space::new(0, 4)).push(chips);
+        }
         if !standalone {
             col = col
                 .push(Space::new(0, 4))
@@ -398,7 +452,7 @@ pub fn spawn_modal<'a>(state: &'a App, form: &'a SpawnForm) -> Element<'a, Messa
     .spacing(0)
     .into();
 
-    // ── Type (MLOPS-5416), Standalone only — an Orchestrator kind's type is
+    // ── Type, Standalone only — an Orchestrator kind's type is
     // "Orchestrator" by definition (it's what `can_spawn` resolution keys
     // on), so there's nothing to pick for it; recorded implicitly in
     // SpawnFormConfirm rather than offered here (round-2 review on PR

@@ -81,7 +81,41 @@ How it stays in sync:
 machine; each mirror rebuilds its own index. Entry objects in the bucket
 are immutable (`entries/<path>@<hash>`); `manifest.json` alone decides
 what's current, and concurrent pushes are serialized by compare-and-swap
-on it. Full design: `docs/superpowers/specs/2026-07-22-remote-brain-design.md`.
+on it.
+
+### Browsing a GitHub-wiki brain in the GitHub UI
+
+The objects above (`entries/<path>@<hash>`) are not wiki pages, so GitHub's
+wiki UI can't show them. After every successful sync, ninox therefore also
+publishes a **readable mirror** into the same wiki repo. It is on by default
+for every GitHub-wiki brain, existing and new; the first sync after upgrading
+builds it with no manual step.
+
+- One flat page per entry, named `<Folder>--<name>` (a short hash is added only
+  if two entries would collide), with frontmatter in a collapsed *Metadata*
+  block. `_rules.md` appears as `Root--_rules`.
+- `[[Target]]`, `[[Target|alias]]` and `[[Target#Heading]]` in entry bodies are
+  rewritten to links to the mirror page, using the same resolution rule as the
+  brain (id, name, or file stem). Unresolved targets (including other
+  catalogues') become plain text, never broken links; code spans and fenced
+  blocks are untouched.
+- One `Index-<Folder>` page per top-level folder: every entry, sorted by title
+  (first `# H1`, else frontmatter `title`/`name`, else filename).
+- A generated block in `_Sidebar.md` linking to those index pages (folder links
+  only, so the sidebar stays small however large the brain gets), and a minimal
+  `Home.md` when the wiki has none. The block sits between
+  `<!-- ninox:generated start -->` and `<!-- ninox:generated end -->`; text
+  outside it is never touched and an existing `Home.md` is left alone.
+- It is rewritten only when the set of entries or their content changes, so an
+  idle brain makes no commits. A failure is logged and never fails the sync.
+- Mirror pages are outputs, not inputs: they are not in the manifest and are
+  never pulled into a local brain. Edit the entry, not the mirror page; edits to
+  generated pages are overwritten. A pre-existing page that isn't ninox-generated
+  is left alone.
+
+**Opting out:** set `wiki_pages = false` in the brain's `.sync.toml` (this
+machine only), or commit `{"disabled": true}` as `.ninox-mirror.json` to the wiki
+(everyone). Stale generated pages are not deleted when you opt out.
 
 ## Which brains a session can use
 
@@ -104,7 +138,7 @@ it:
 - Your **local brain** (the session's write brain, normally `default`) gets
   **every entry** an agent or the harvest writes, with no rules filter.
 - **Other brains you can write to** each carry **write rules**, a
-  natural-language prompt such as "MLOps knowledge: how our systems behave,
+  natural-language prompt such as "Team knowledge: how our systems behave,
   decisions and why, runbooks. No personal notes, no secrets." An entry is
   copied to such a brain only when the agent judges its rules fit. No fit
   means the entry stays in your local brain alone. A brain with **no rules** is never a copy target by default (a freshly connected brain would otherwise receive every entry); `brain add`, `brain rules` and the harvest all show it as "no rules set, so entries aren't copied here unless the user asks".
@@ -125,8 +159,8 @@ Rules live with the brain, so you manage a brain once:
       write_rules_override = "no transcripts, no raw logs"   # default brain
 
       [[brain.catalogues]]
-      name = "mlops"
-      path = "~/.config/ninox/brains/mlops"
+      name = "team"
+      path = "~/.config/ninox/brains/team"
       write_rules_override = "only things I verified myself"
 
 The rules reach the agent at write time, in the output of the command itself:

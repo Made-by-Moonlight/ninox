@@ -1,5 +1,5 @@
 //! The Worker Types tab — `WorkerTypes.dc.html`'s list+form editor, over
-//! `ninox_core::worker_type_cli`'s backend (landed in MLOPS-5416 PR1).
+//! `ninox_core::worker_type_cli`'s backend (landed in PROJ-5416 PR1).
 //! Replaces `View::WorkerTypes`'s placeholder.
 //!
 //! Styled with the v1 shell's dark/sans token set (`shell::tokens`), the

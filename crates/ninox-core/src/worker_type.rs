@@ -2,8 +2,7 @@
 //! Researcher, Evaluator) overlaid by `[[worker_types]]` config entries,
 //! mirroring `harness.rs`'s `HarnessSpec`/`HarnessRegistry` shape exactly
 //! (whole-entry replace by name, no caching — loaded fresh on every
-//! `AppConfig::load()`). See
-//! `docs/superpowers/specs/2026-10-22-worker-types-backend-design.md`.
+//! `AppConfig::load()`).
 //!
 //! "Implementor" is the canonical name for the general-purpose worker role
 //! (named this, not "Worker", per the 29 Oct user decision — "worker" is
@@ -20,8 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::AppConfig;
 
 /// A worker type's permission profile. Reused verbatim from the
-/// worker-permission-model design
-/// (`docs/superpowers/specs/2026-10-05-worker-permission-model-design.md`),
+/// worker-permission-model design,
 /// scoped per worker type here instead of globally — same
 /// `allow`/`deny`/`ask` rule-string shape, in Claude Code's own
 /// `permissions.allow/deny/ask` pattern syntax. That spec's enforcement
@@ -102,7 +100,7 @@ pub struct WorkerTypeSpec {
     pub allow_nested_spawn: bool,
     /// Excludes this type from `WorkerTypeRegistry::user_facing_names()`
     /// and from `ninox spawn --type` for any caller — a system type (e.g.
-    /// MLOPS-5415's `prompt`) that exists for ninox's own internal use, not
+    /// PROJ-5415's `prompt`) that exists for ninox's own internal use, not
     /// for a human or agent to pick.
     #[serde(default)]
     pub hidden: bool,
@@ -124,7 +122,7 @@ pub struct WorkerTypeSpec {
     /// (the user, at a terminal/GUI/TUI) is always allowed regardless of
     /// this flag — see `orchestrator_auth::authorize_worker_type_mutation`.
     /// `Orchestrator` carries this `true` by default; a non-orchestrator
-    /// type (e.g. MLOPS-5415's `prompt`, once it lands) opts in explicitly.
+    /// type (e.g. PROJ-5415's `prompt`, once it lands) opts in explicitly.
     #[serde(default)]
     pub can_manage_types: bool,
     /// Resolved into the spawned session's `success_criteria` (overridable
@@ -290,7 +288,7 @@ pub fn canonical_name(name: &str) -> String {
     ALIASES.iter().find(|(alias, _)| *alias == name).map_or_else(|| name.to_string(), |(_, canonical)| canonical.to_string())
 }
 
-/// The built-in worker type backing the "Ask ninox" prompt (MLOPS-5415) —
+/// The built-in worker type backing the "Ask ninox" prompt —
 /// one long-running, per-machine singleton session, never a one-shot task
 /// spawn. Marked `hidden` (an internal system type, not user-facing) and
 /// `can_manage_types: true` (its role brief explicitly offers worker-type
@@ -763,7 +761,7 @@ impl WorkerTypeRegistry {
 
     /// `names()` minus `hidden` types — what `ninox worker-type list`, the
     /// Worker Types tab, and an unknown-`--type` error's suggestion list
-    /// should show. A system type (e.g. MLOPS-5415's `prompt`) exists for
+    /// should show. A system type (e.g. PROJ-5415's `prompt`) exists for
     /// ninox's own use and is never a valid pick here.
     pub fn user_facing_names(&self) -> Vec<String> {
         self.specs.values().filter(|s| !s.hidden).map(|s| s.name.clone()).collect()

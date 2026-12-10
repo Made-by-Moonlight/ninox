@@ -36,7 +36,7 @@ pub struct SessionPr {
 }
 
 impl SessionPr {
-    /// `repo#number` with the owner dropped: `bellhop#1466`.
+    /// `repo#number` with the owner dropped: `widgets#1466`.
     pub fn label(&self) -> String {
         let name = self.repo.rsplit('/').next().unwrap_or(&self.repo);
         if name.is_empty() { format!("#{}", self.number) } else { format!("{name}#{}", self.number) }
@@ -247,7 +247,7 @@ pub fn lead(prs: &[SessionPr]) -> Option<&SessionPr> {
 }
 
 /// One-line summary for sidebars, cards and lists, `None` without PRs:
-/// `PR #7`, `PR bellhop#1466 +3 · 1 failing`, `4 PRs merged`.
+/// `PR #7`, `PR widgets#1466 +3 · 1 failing`, `4 PRs merged`.
 pub fn summary(prs: &[SessionPr]) -> Option<String> {
     let lead = lead(prs)?;
     if prs.len() == 1 {
@@ -309,9 +309,9 @@ mod tests {
     #[test]
     fn tracked_pr_plus_every_watch_as_opener_and_nobody_elses() {
         let s = store();
-        let sess = session("w1", "o/bellhop", Some(1466));
+        let sess = session("w1", "o/widgets", Some(1466));
         s.upsert_session(&sess).unwrap();
-        watch(&s, "o/bellhop", 1473, "w1");
+        watch(&s, "o/widgets", 1473, "w1");
         watch(&s, "o/manifests", 988, "w1");
         watch(&s, "o/manifests", 989, "w1");
         watch(&s, "o/other", 5, "someone-else");
@@ -350,21 +350,21 @@ mod tests {
     #[test]
     fn failing_checks_rank_ahead_of_pending_ones_and_agree_with_the_chip_colour() {
         let s = store();
-        let sess = session("w1", "o/bellhop", Some(1466));
+        let sess = session("w1", "o/widgets", Some(1466));
         // #1466: 28/53 passing, the rest pending. #1473: 9/12 passing, 3 failing.
-        let mut pending = view("o/bellhop", 1466, "OPEN", false, &[]);
+        let mut pending = view("o/widgets", 1466, "OPEN", false, &[]);
         pending.checks = (0..53).map(|i| CheckView { name: "c".into(), status: if i < 28 { "completed" } else { "in_progress" }.into(), conclusion: (i < 28).then(|| "success".to_string()) }).collect();
         pending.ci = CiVerdict::Pending;
-        let mut failing = view("o/bellhop", 1473, "OPEN", false, &[]);
+        let mut failing = view("o/widgets", 1473, "OPEN", false, &[]);
         failing.checks = (0..12).map(|i| CheckView { name: "c".into(), status: "completed".into(), conclusion: Some(if i < 9 { "success" } else { "failure" }.into()) }).collect();
         failing.ci = CiVerdict::Failed;
         s.save_pr_status(&pending).unwrap();
         s.save_pr_status(&failing).unwrap();
-        watch(&s, "o/bellhop", 1473, "w1");
+        watch(&s, "o/widgets", 1473, "w1");
         let prs = for_session(&s, &sess);
         assert_eq!(prs.iter().map(|p| p.number).collect::<Vec<_>>(), vec![1473, 1466]);
         assert!(prs[0].is_failing() && !prs[1].is_failing() && prs[1].is_pending());
-        assert_eq!(summary(&prs).as_deref(), Some("PR bellhop#1473 +1 · 1 failing"));
+        assert_eq!(summary(&prs).as_deref(), Some("PR widgets#1473 +1 · 1 failing"));
     }
 
     #[test]
@@ -425,14 +425,14 @@ mod tests {
     #[test]
     fn summary_names_the_lead_open_pr_count_and_failures() {
         let s = store();
-        let sess = session("w1", "o/bellhop", Some(1466));
-        s.save_pr_status(&view("o/bellhop", 1466, "OPEN", false, &[("completed", Some("failure"))])).unwrap();
-        s.save_pr_status(&view("o/bellhop", 1473, "OPEN", false, &[("completed", Some("success"))])).unwrap();
-        s.save_pr_status(&view("o/bellhop", 900, "MERGED", true, &[])).unwrap();
-        watch(&s, "o/bellhop", 1473, "w1");
-        watch(&s, "o/bellhop", 900, "w1");
+        let sess = session("w1", "o/widgets", Some(1466));
+        s.save_pr_status(&view("o/widgets", 1466, "OPEN", false, &[("completed", Some("failure"))])).unwrap();
+        s.save_pr_status(&view("o/widgets", 1473, "OPEN", false, &[("completed", Some("success"))])).unwrap();
+        s.save_pr_status(&view("o/widgets", 900, "MERGED", true, &[])).unwrap();
+        watch(&s, "o/widgets", 1473, "w1");
+        watch(&s, "o/widgets", 900, "w1");
         let prs = for_session(&s, &sess);
-        assert_eq!(summary(&prs).as_deref(), Some("PR bellhop#1466 +2 · 1 failing"));
+        assert_eq!(summary(&prs).as_deref(), Some("PR widgets#1466 +2 · 1 failing"));
         assert_eq!(summary(&prs[..1]).as_deref(), Some("PR #1466"));
         assert_eq!(summary(&[]), None);
     }

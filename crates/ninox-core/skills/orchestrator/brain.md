@@ -123,6 +123,15 @@ At the start of work in unfamiliar territory, query before exploring:
 {{NINOX_BIN}} brain related <id-from-a-query-result>
 ```
 
+## GitHub-wiki brains
+
+If a brain's remote is a GitHub wiki, ninox also publishes a readable mirror
+of its entries there (pages, `Index-<Folder>` pages and a generated
+`_Sidebar.md` block) after each sync, so humans can browse it in the GitHub UI.
+Never write to those generated wiki pages — they are overwritten from the
+entries. Add or edit the entry with `ninox brain add` instead. Opt out with
+`wiki_pages = false` in the brain's `.sync.toml`.
+
 ## The Rule
 
 **Before exploring anything unfamiliar, query first.** As soon as you learn

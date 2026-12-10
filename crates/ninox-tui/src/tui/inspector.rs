@@ -195,6 +195,25 @@ fn kv(out: &mut Vec<Line<'static>>, p: &Palette, k: &str, v: String, width: usiz
     }
 }
 
+/// Read-only lines for the Info tab: an orchestrator's grants one per entry
+/// (state, worker, quote, timing, use count), a worker's one-line summary.
+/// Empty when there is nothing to say. Revoking is GUI and CLI only.
+pub fn grant_lines(rows: &[ninox_core::grants_view::GrantRow], is_orchestrator: bool, id: &str, now: i64) -> Vec<String> {
+    use ninox_core::grants_view::{format_age, format_span, worker_summary};
+    if !is_orchestrator {
+        let summary = worker_summary(rows, id);
+        return if summary == "No grants" { Vec::new() } else { vec![summary] };
+    }
+    rows.iter()
+        .filter(|r| r.orchestrator == id)
+        .map(|r| {
+            let typed = r.typed_at.map_or_else(|| "typed at an unknown time".to_string(), |t| format!("typed {}", format_age(now - t)));
+            let left = r.expires_in.map(|s| format!(" · {} left", format_span(s))).unwrap_or_default();
+            format!("{} · {} · \"{}\" · {typed}{left} · {} auto-allowed", r.status.label(), r.worker_label(), r.quote, r.uses)
+        })
+        .collect()
+}
+
 pub fn info_lines(st: &TuiState, r: &Row, width: usize) -> Vec<Line<'static>> {
     use super::view::{activity_label, ago_opt};
     let p = &st.palette;
@@ -260,6 +279,15 @@ pub fn info_lines(st: &TuiState, r: &Row, width: usize) -> Vec<Line<'static>> {
     if let Some(sum) = &s.summary {
         out.push(Line::from(""));
         wrapped(&mut out, sum, width, Style::default().fg(p.ink_2));
+    }
+
+    let grants = grant_lines(&st.grants, r.is_orchestrator, r.id(), st.now_ms / 1000);
+    if !grants.is_empty() {
+        out.push(Line::from(""));
+        out.push(heading(p, "GRANTS".to_string()));
+        for g in grants {
+            wrapped(&mut out, &g, width, Style::default().fg(p.ink));
+        }
     }
 
     // `sync_detail_pr` runs once per refresh tick, so a selection change can
@@ -440,6 +468,43 @@ pub fn diff_lines(st: &TuiState, r: &Row, width: usize) -> Vec<Line<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ninox_core::grants_view::{GrantRow, GrantStatus};
+
+    fn grant(id: &str, orch: &str, worker: &str, status: GrantStatus, expires_in: Option<i64>) -> GrantRow {
+        GrantRow {
+            id: id.into(), set_id: "u".into(), orchestrator: orch.into(), worker: worker.into(), worker_name: None, status,
+            quote: "Yes go ahead and push.".into(), typed_at: Some(940), patterns: vec![], created_at: 0,
+            expires_at: 0, expires_in, uses: 2,
+        }
+    }
+
+    #[test]
+    fn an_orchestrator_lists_its_own_grants_read_only_and_a_worker_gets_a_summary() {
+        let rows = vec![
+            grant("g1", "o1", "w1", GrantStatus::Active, Some(7200)),
+            grant("g2", "o1", "w2", GrantStatus::Revoked, None),
+            grant("g3", "o2", "w9", GrantStatus::Active, Some(60)),
+        ];
+        let o = grant_lines(&rows, true, "o1", 1000);
+        assert_eq!(o.len(), 2, "another orchestrator's grant is not listed");
+        assert_eq!(o[0], "active · w1 · \"Yes go ahead and push.\" · typed 60s ago · 2h left · 2 auto-allowed");
+        assert!(o[1].starts_with("revoked · w2") && !o[1].contains("left"), "{}", o[1]);
+        assert_eq!(grant_lines(&rows, false, "w1", 1000), ["1 active · 2 auto-allowed calls · next ends in 2h"]);
+        assert!(grant_lines(&rows, false, "nobody", 1000).is_empty());
+        assert!(grant_lines(&[], true, "o1", 1000).is_empty());
+    }
+
+    #[test]
+    fn the_info_tab_shows_a_grants_section_only_when_there_are_grants() {
+        let mut st = TuiState { rows: vec![Row::test_row("a")], now_ms: 1_000_000, ..Default::default() };
+        let text = |st: &TuiState| -> String {
+            info_lines(st, &st.rows[0], 80).iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>() + "\n").collect()
+        };
+        assert!(!text(&st).contains("GRANTS"));
+        st.grants = vec![grant("g1", "o1", "a", GrantStatus::Active, Some(600))];
+        let shown = text(&st);
+        assert!(shown.contains("GRANTS") && shown.contains("1 active"), "{shown}");
+    }
 
     #[test]
     fn an_unknown_start_reads_as_a_dash_not_dash_ago() {

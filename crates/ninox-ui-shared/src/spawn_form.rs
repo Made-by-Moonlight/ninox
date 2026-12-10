@@ -15,7 +15,7 @@ pub enum SpawnKind {
 }
 
 /// Default worker type for a new spawn — the general-purpose role, per the
-/// 29 Oct decision on MLOPS-5416's Type field ("Implementor by default").
+/// 29 Oct decision on PROJ-5416's Type field ("Implementor by default").
 pub const DEFAULT_WORKER_TYPE: &str = "Implementor";
 
 /// Minimum number of historical non-zero `cost_usd` samples (for the exact

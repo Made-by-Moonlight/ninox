@@ -5,7 +5,7 @@
 //! before every change so edits made elsewhere (the desktop app, an
 //! editor) are never clobbered.
 
-use ninox_core::config::{AppConfig, CompletionMode, EditorChoice, RestorePolicy, SendMechanism, ThemeVariant, TuiColors, TuiConfig, UpdateChannel};
+use ninox_core::config::{AppConfig, CompletionMode, EditorChoice, GuiView, RestorePolicy, SendMechanism, ThemeVariant, TuiColors, TuiConfig, UpdateChannel};
 use ninox_core::runtime::Backend;
 use serde::Serialize;
 
@@ -21,6 +21,7 @@ pub enum FieldId {
     Prefix,
     Colors,
     Theme,
+    GuiView,
     OrchHarness,
     OrchModel,
     WorkerHarness,
@@ -114,7 +115,7 @@ impl FieldId {
     pub fn section(&self) -> Option<SettingsSection> {
         use SettingsSection as S;
         Some(match self {
-            Self::Theme | Self::Colors => S::Appearance,
+            Self::Theme | Self::Colors | Self::GuiView => S::Appearance,
             Self::OrchHarness | Self::OrchModel | Self::WorkerHarness | Self::WorkerModel | Self::Editor => S::Agents,
             Self::Harness(_) => S::Harnesses,
             Self::SendMechanism | Self::PrWatch => S::Messaging,
@@ -189,6 +190,7 @@ fn pick<T: Serialize + Copy>(all: &[T], s: &str) -> Option<T> {
 }
 
 const THEMES: [ThemeVariant; 3] = [ThemeVariant::Light, ThemeVariant::Dark, ThemeVariant::Ninox];
+const VIEWS: [GuiView; 3] = GuiView::ALL;
 const COLORS: [TuiColors; 2] = [TuiColors::Terminal, TuiColors::FieldNotes];
 const CHANNELS: [UpdateChannel; 2] = [UpdateChannel::Stable, UpdateChannel::Alpha];
 const RESET_MODES: [ninox_core::config::ResetMode; 3] =
@@ -276,6 +278,16 @@ pub fn fields(cfg: &AppConfig) -> Vec<Field> {
             Kind::Choice,
             THEMES.iter().map(slug).collect(),
             "The desktop app's theme; the TUI paints it too when colours = field-notes.",
+        ),
+        f(
+            FieldId::GuiView,
+            "Desktop app",
+            "View",
+            slug(&cfg.gui.view),
+            Kind::Choice,
+            VIEWS.iter().map(slug).collect(),
+            "What the first tab shows. agent: session list beside the live terminal. fleet: every fleet as \
+             cards. swarm: coming soon. Takes effect immediately.",
         ),
         f(
             FieldId::OrchHarness,
@@ -602,6 +614,7 @@ fn set(cfg: &mut AppConfig, field: &Field, s: &str) -> Result<(), String> {
         }
         FieldId::Colors => cfg.tui.colors = pick(&COLORS, s).ok_or_else(bad)?,
         FieldId::Theme => cfg.theme = pick(&THEMES, s).ok_or_else(bad)?,
+        FieldId::GuiView => cfg.gui.view = pick(&VIEWS, s).ok_or_else(bad)?,
         FieldId::OrchHarness | FieldId::WorkerHarness => {
             if !field.options.iter().any(|o| o == s) {
                 return Err(bad());
@@ -722,6 +735,7 @@ mod tests {
             FieldId::Prefix,
             FieldId::Colors,
             FieldId::Theme,
+            FieldId::GuiView,
             FieldId::OrchHarness,
             FieldId::OrchModel,
             FieldId::WorkerHarness,
@@ -746,8 +760,8 @@ mod tests {
             assert!(fs.iter().any(|f| f.id == id), "{id:?} missing");
         }
         let backend = field(&fs, &FieldId::RuntimeBackend);
-        assert_eq!(backend.options, ["tmux", "ptyd"]);
-        assert_eq!(backend.help, Backend::Tmux.description());
+        assert_eq!(backend.options, ["ptyd", "tmux"]);
+        assert_eq!(backend.help, Backend::Ptyd.description());
         assert_eq!(field(&fs, &FieldId::SendMechanism).options, ["session_socket", "inbox", "keystrokes"]);
         assert!(field(&fs, &FieldId::Harness("claude-code".into())).locked);
         let sections: Vec<&str> = fs.iter().map(|f| f.section).collect();
@@ -791,9 +805,9 @@ mod tests {
     fn choices_cycle_both_ways_and_wrap() {
         let mut cfg = AppConfig::default();
         step(&mut cfg, FieldId::RuntimeBackend, false).unwrap();
-        assert_eq!(cfg.runtime.backend, Backend::Ptyd);
-        step(&mut cfg, FieldId::RuntimeBackend, false).unwrap();
         assert_eq!(cfg.runtime.backend, Backend::Tmux);
+        step(&mut cfg, FieldId::RuntimeBackend, false).unwrap();
+        assert_eq!(cfg.runtime.backend, Backend::Ptyd);
         step(&mut cfg, FieldId::RestorePolicy, true).unwrap();
         assert_eq!(cfg.fleet.restore_policy, RestorePolicy::Auto);
         step(&mut cfg, FieldId::SendMechanism, false).unwrap();
@@ -930,6 +944,7 @@ mod tests {
         cfg.remote_machines.machines.push(ninox_core::config::MachineProfile {
             id: "m1".into(), label: "gpu-box".into(), ssh_target: "gpu".into(),
             remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
         });
         let fs = fields(&cfg);
         assert_eq!(field(&fs, &FieldId::SessionLimit(None)).value, "6");
@@ -973,7 +988,7 @@ mod tests {
             )
             .unwrap();
             let (_, msg) = save(&Change::Step { id: FieldId::RuntimeBackend, back: false }).unwrap();
-            assert!(msg.contains("ptyd"), "{msg}");
+            assert!(msg.contains("tmux"), "{msg}");
             // Edited elsewhere between two changes: the next save keeps it.
             let mut other = AppConfig::load().unwrap();
             other.zoom = 1.5;
@@ -981,7 +996,7 @@ mod tests {
             save(&Change::Set { id: FieldId::Port, text: "9999".into() }).unwrap();
 
             let back = AppConfig::load().unwrap();
-            assert_eq!(back.runtime.backend, Backend::Ptyd);
+            assert_eq!(back.runtime.backend, Backend::Tmux);
             assert_eq!(back.port, 9999);
             assert_eq!(back.zoom, 1.5);
             assert_eq!(back.font_size, 15.0);

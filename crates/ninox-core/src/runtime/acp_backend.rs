@@ -1,9 +1,7 @@
 //! [`SessionBackend`] for a harness speaking the Agent Client Protocol
 //! (ACP) natively or via an adapter subprocess over stdio — OpenCode
 //! (`opencode acp`, native), Codex (`@agentclientprotocol/codex-acp`) and Pi
-//! (`pi-acp@0.0.34`, pinned). See
-//! `docs/superpowers/specs/2026-10-21-cross-harness-messaging-design.md`'s
-//! "Resolved decisions" section (decision 2): Antigravity is permanently
+//! (`pi-acp@0.0.34`, pinned). Antigravity is permanently
 //! deferred — every available adapter is an unofficial wrapper and several
 //! flag Google's ToS as treating third-party access as grounds for account
 //! suspension, a disqualifying risk independent of maturity.

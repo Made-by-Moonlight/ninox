@@ -1,7 +1,6 @@
 //! The orchestrator "Plan" panel — a live, rendered, selectable view of an
 //! orchestrator's registered goals/plan markdown doc (`ninox plan
-//! register`). Spec: docs/superpowers/specs/2026-08-26-orchestrator-plan-
-//! tracking-design.md.
+//! register`).
 //!
 //! Each markdown block (heading/paragraph/list item/code block) renders as
 //! its own `text_editor` widget, sized per block kind — a single

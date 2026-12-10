@@ -251,7 +251,7 @@ pub fn shows_report(st: &TuiState, r: &Row) -> bool {
 pub fn buttons(st: &TuiState, r: &Row) -> Vec<ReportButton> {
     let data = st.reports.get(r.id()).and_then(|s| s.data.as_ref());
     let mut v = vec![ReportButton::Remove];
-    if data.is_some_and(|d| d.resumable) {
+    if data.is_some_and(|d| d.resumable) && !st.show_archived {
         v.push(ReportButton::Resume);
     }
     if data.and_then(|d| d.pr.as_ref()).and_then(|p| p.url.as_ref()).is_some() {

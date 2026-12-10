@@ -342,7 +342,7 @@ pub(crate) mod tests {
         let mut v = SourcesView { open: true, ..Default::default() };
         let cats = vec![
             source("default", None, true),
-            source("team-mlops", Some("https://github.com/acme/brain/wiki"), true),
+            source("team-brain", Some("https://github.com/acme/brain/wiki"), true),
             source("research-archive", Some("s3://bucket/brain"), false),
         ];
         let status = vec![
@@ -388,15 +388,15 @@ pub(crate) mod tests {
         let mut reordered = v.catalogues.clone();
         reordered.swap(0, 1);
         v.set_catalogues(reordered, Vec::new());
-        assert_eq!(v.selected().unwrap().name, "team-mlops");
+        assert_eq!(v.selected().unwrap().name, "team-brain");
     }
 
     #[test]
     fn a_reload_keeps_an_in_flight_sync_and_the_last_error() {
         let mut v = sample();
-        let started = v.start_sync(&["team-mlops".into()]);
+        let started = v.start_sync(&["team-brain".into()]);
         assert_eq!(started.len(), 1);
-        assert!(v.start_sync(&["team-mlops".into()]).is_empty(), "a source already syncing isn't started twice");
+        assert!(v.start_sync(&["team-brain".into()]).is_empty(), "a source already syncing isn't started twice");
         let path = v.catalogues[1].path.clone();
         v.status.get_mut(&path).unwrap().last_error = Some("boom".into());
         v.set_catalogues(v.catalogues.clone(), vec![(path.clone(), SourceStatus::default())]);

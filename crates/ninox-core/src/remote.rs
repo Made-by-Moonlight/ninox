@@ -1,5 +1,4 @@
 //! SSH transport for reaching a remote machine's `ninox-server`/`ninox-ptyd`
-//! — see `docs/superpowers/specs/2026-10-05-remote-sessions-design.md` §1-2.
 //!
 //! Ninox implements no authentication of its own here: every function below
 //! shells out to the user's own `ssh`/`scp`, so whatever `~/.ssh/config`,
@@ -45,7 +44,7 @@ pub fn control_socket_path(profile_id: &str) -> PathBuf {
 
 /// Single-quote `s` for safe inclusion in a remote shell command line,
 /// escaping any embedded single quotes (`'` -> `'\''`).
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -321,7 +320,7 @@ pub const REMOTE_INSTALL_DIR: &str = ".local/bin";
 /// freshly transferred binary before atomically installing it — see
 /// [`atomic_install_script`] for why a direct overwrite of the real path is
 /// unsafe.
-fn install_tmp_name() -> String {
+pub(crate) fn install_tmp_name() -> String {
     format!(".ninox.update-{}", std::process::id())
 }
 
@@ -346,7 +345,7 @@ fn atomic_install_script(tmp_name: &str) -> String {
 /// shell-quoted remote path) into `tmp_name` — the `cargo install`
 /// fallback's equivalent of [`install_local_binary`]'s scp-then-rename,
 /// sharing the same never-overwrite-the-running-binary-directly approach.
-fn stage_and_install_script(cp_source: &str, tmp_name: &str) -> String {
+pub(crate) fn stage_and_install_script(cp_source: &str, tmp_name: &str) -> String {
     format!(
         "mkdir -p \"$HOME/{REMOTE_INSTALL_DIR}\" && cp {cp_source} \"$HOME/{REMOTE_INSTALL_DIR}/{tmp_name}\" && {}",
         atomic_install_script(tmp_name)
@@ -720,7 +719,7 @@ pub fn local_platform() -> (String, String) {
 }
 
 /// `uname`'s OS token normalized to `std::env::consts::OS` vocabulary.
-fn normalize_os(raw: &str) -> String {
+pub(crate) fn normalize_os(raw: &str) -> String {
     match raw.trim() {
         "Darwin" => "macos".to_string(),
         "Linux" => "linux".to_string(),
@@ -730,7 +729,7 @@ fn normalize_os(raw: &str) -> String {
 
 /// `uname`'s machine-hardware token normalized to `std::env::consts::ARCH`
 /// vocabulary (macOS's `uname -m` reports `arm64`, not `aarch64`).
-fn normalize_arch(raw: &str) -> String {
+pub(crate) fn normalize_arch(raw: &str) -> String {
     match raw.trim() {
         "arm64" => "aarch64".to_string(),
         "amd64" => "x86_64".to_string(),
@@ -878,7 +877,7 @@ fn remote_bin_name<'a>(remote_os: &str, local_bin: &'a Path) -> Result<&'a str> 
 /// [`bu::target_triple`]/[`bu::generic_package`], so calling this for an
 /// unsupported platform would otherwise panic on the `.expect()`s below
 /// instead of erroring cleanly).
-fn install_prebuilt_binary(
+pub fn install_prebuilt_binary(
     target: &str,
     control_path: &Path,
     local_bin: &Path,
@@ -1019,8 +1018,7 @@ impl RemoteInstallBackend for SshInstallBackend<'_> {
 }
 
 /// The `ssh` argv that attaches to `id`'s pane by recursing into
-/// `profile`'s own machine's `ninox pane attach <id>` — resolved decision #1
-/// of `docs/superpowers/specs/2026-10-05-remote-sessions-design.md`. `-t`
+/// `profile`'s own machine's `ninox pane attach <id>`. `-t`
 /// allocates a remote pty, so SIGWINCH/resize and Ctrl-C pass through
 /// exactly as any interactive SSH session; detach semantics are whatever
 /// the remote machine's own `ninox pane attach` provides, since this is
@@ -1160,8 +1158,7 @@ pub fn list_remote_orchestrators(target: &str, control_path: &Path) -> Result<Ve
 
 /// `workspace`'s unified diff against its default branch, computed on
 /// `target` over its SSH connection instead of a local `git diff` — see
-/// `routes::sessions::session_diff` in `ninox-server` and resolved decision
-/// #4 of `docs/superpowers/specs/2026-10-05-remote-sessions-design.md`.
+/// `routes::sessions::session_diff` in `ninox-server`.
 /// Detects the default branch (mirroring
 /// `lifecycle::brain_harvest::detect_default_branch`'s origin/HEAD → local
 /// `main` → local `master` fallback) and runs the diff in a single remote
@@ -1448,6 +1445,7 @@ mod tests {
             ssh_target: ssh_target.to_string(),
             remote_session: "default".to_string(),
             enabled: true,
+            bootstrap: Default::default(),
         }
     }
 

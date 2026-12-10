@@ -1178,6 +1178,79 @@ mod tests {
         assert!(screen.contains("[Ninox restart note]"), "restart note was delivered to the resumed pane: {screen}");
     }
 
+    /// The pane is killed before the permission profile is seeded, so a
+    /// seeding failure must leave the row in the caller's failure status
+    /// rather than Working with no pane behind it.
+    #[tokio::test]
+    async fn a_relaunch_that_cannot_seed_permissions_does_not_leave_the_row_working() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let st = store();
+        let ws = tempfile::tempdir().unwrap();
+        let id = format!("seedfail-{}", std::process::id());
+        let mut config = AppConfig::default();
+        config.harnesses.insert("no-prompts".into(), ninox_core::harness::HarnessSpec {
+            enabled: true,
+            binary: Some("sh".into()),
+            no_permission_prompts: true,
+            ..Default::default()
+        });
+        let mut scoped = ninox_core::worker_type::WorkerTypeSpec { name: "Scoped".into(), ..Default::default() };
+        scoped.permissions.enabled = true;
+        config.worker_types.push(scoped);
+        let mut w = session(&id, Some("orch"), SessionStatus::Working, ws.path().to_str().unwrap());
+        w.agent_type = "no-prompts".into();
+        w.worker_type = Some("Scoped".into());
+        st.upsert_session(&w).unwrap();
+
+        let req = refile_request(&st, w, false, &config, 1).expect("workspace recorded");
+        let engine = Engine::new(st.clone());
+        let err = relaunch_in_place(engine, req, &config, false).await.unwrap_err();
+
+        assert!(err.contains("permission rules enabled"), "{err}");
+        assert_eq!(st.get_session(&id).unwrap().unwrap().status, SessionStatus::Terminated);
+    }
+
+    #[tokio::test]
+    async fn an_archived_session_is_not_relaunched_or_killed() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let st = store();
+        let ws = tempfile::tempdir().unwrap();
+        let id = format!("archived-w-{}", std::process::id());
+        st.upsert_orchestrator(&ninox_core::types::Orchestrator { id: "orch".into(), name: "orch".into(), created_at: 1 }).unwrap();
+        st.upsert_session(&session("orch", None, SessionStatus::Terminated, ws.path().to_str().unwrap())).unwrap();
+        let w = session(&id, Some("orch"), SessionStatus::Terminated, ws.path().to_str().unwrap());
+        st.upsert_session(&w).unwrap();
+        st.archive_orchestrator("orch", 1).unwrap();
+
+        let config = AppConfig::default();
+        let req = refile_request(&st, w, false, &config, 1).expect("workspace recorded");
+        let err = relaunch_in_place(Engine::new(st.clone()), req, &config, false).await.unwrap_err();
+        assert!(err.contains("archived fleet"), "{err}");
+        assert_eq!(st.get_session(&id).unwrap().unwrap().status, SessionStatus::Terminated);
+    }
+
+    /// A custom-workspace orchestrator whose folder has gone: the reseed fails
+    /// after the pane was killed, so the row must not stay Working.
+    #[tokio::test]
+    async fn a_relaunch_whose_custom_workspace_is_gone_does_not_leave_the_row_working() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let st = store();
+        let ws = tempfile::tempdir().unwrap();
+        let id = format!("customgone-{}", std::process::id());
+        let mut o = session(&id, None, SessionStatus::Working, ws.path().to_str().unwrap());
+        o.agent_type = "claude-code".into();
+        st.upsert_orchestrator(&Orchestrator { id: id.clone(), name: id.clone(), created_at: 0 }).unwrap();
+        st.upsert_session(&o).unwrap();
+        st.set_custom_workspace(&id, "/nonexistent/ninox-custom-workspace").unwrap();
+
+        let config = AppConfig::default();
+        let req = refile_request(&st, o, true, &config, 1).expect("workspace recorded");
+        let err = relaunch_in_place(Engine::new(st.clone()), req, &config, false).await.unwrap_err();
+
+        assert!(err.contains("no longer exists"), "{err}");
+        assert_eq!(st.get_session(&id).unwrap().unwrap().status, SessionStatus::Terminated);
+    }
+
     /// A resume goes through `relaunch_in_place`, which every relaunch path
     /// shares: an enforced type's rules are (re)seeded into the workspace
     /// and the row keeps `Standard`, even if the rules file was deleted.

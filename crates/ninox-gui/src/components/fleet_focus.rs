@@ -1,4 +1,4 @@
-//! The Fleet tab's opened-island view (MLOPS-5339 slice 3) — one
+//! The Fleet tab's opened-island view (PROJ-5339 slice 3) — one
 //! orchestrator's own tree as full cards, matching `FleetFocused.dc.html`.
 //! Reuses `ninox_overview::islands::Island` membership (never re-derives
 //! which sessions belong to this island) and `fleet_islands`'s status/badge
@@ -517,6 +517,13 @@ fn breadcrumb<'a>(app: &'a App, island: &Island) -> Element<'a, Message> {
     let done = island.summary.done;
     let stopped = island.summary.stopped;
 
+    let archived = island
+        .root
+        .as_ref()
+        .and_then(|r| app.archived_info.get(r))
+        .map(|info| format!(" · Archived {} (read-only)", ninox_core::fleet::format_local(info.archived_at)))
+        .unwrap_or_default();
+
     row![
         button(text("Fleet").size(12).font(crate::style::SANS).color(tokens::VIOLET_BADGE_FG))
             .on_press(Message::FleetCloseIsland)
@@ -529,7 +536,7 @@ fn breadcrumb<'a>(app: &'a App, island: &Island) -> Element<'a, Message> {
             }),
         text("›").size(12).color(tokens::DIM2),
         text(truncate_chars(&island.name, 40)).size(12).font(crate::style::SANS).color(tokens::TEXT),
-        text(format!("· {active} active · {done} done · {stopped} stopped")).size(11).color(tokens::DIM2),
+        text(format!("· {active} active · {done} done · {stopped} stopped{archived}")).size(11).color(tokens::DIM2),
         Space::new(10, 0),
         key_hint("esc"),
         text("back to fleet").size(10.5).color(tokens::DIM2),

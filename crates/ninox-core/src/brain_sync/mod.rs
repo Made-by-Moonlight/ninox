@@ -1,5 +1,4 @@
 //! Remote brain sync: team-shared brains over S3-compatible storage.
-//! See docs/superpowers/specs/2026-07-22-remote-brain-design.md.
 
 #[cfg(test)]
 mod conformance;
@@ -9,6 +8,7 @@ pub mod github_wiki;
 pub mod manifest;
 pub mod s3;
 pub mod store;
+pub mod wiki_mirror;
 
 pub use config::{ensure_sync_toml, is_github_wiki_remote, SyncToml, SYNC_TOML};
 pub use diff::{plan_sync, SyncPlan};
@@ -151,6 +151,56 @@ impl BrainSync {
         Ok(())
     }
 
+    /// Keep the wiki's readable mirror (pages, indexes, sidebar block) in step
+    /// with `manifest`. Best-effort: a failure is logged and never fails the
+    /// sync, since the entries themselves are already safely pushed.
+    async fn publish_wiki_mirror(&self, manifest: &Manifest) {
+        if !self.cfg.wiki_pages || !self.cfg.is_github_wiki() {
+            return;
+        }
+        if let Err(e) = self.try_publish_wiki_mirror(manifest).await {
+            tracing::warn!("brain sync: wiki mirror not updated: {e:#}");
+        }
+    }
+
+    async fn try_publish_wiki_mirror(&self, manifest: &Manifest) -> Result<()> {
+        use wiki_mirror::{build, fingerprint, is_mirrored};
+        let fp = fingerprint(manifest.entries.iter().map(|(rel, e)| (rel.as_str(), e.sha256.as_str())));
+        if self.store.mirror_is_current(&fp).await? {
+            return Ok(());
+        }
+        let mut entries = Vec::new();
+        let mut skipped = false;
+        for (rel, entry) in manifest.entries.iter().filter(|(rel, _)| is_mirrored(rel)) {
+            let local = fs::read(self.brain_path.join(rel)).ok().filter(|b| sha256_hex(b) == entry.sha256);
+            let bytes = match local {
+                Some(b) => b,
+                None => match self.store.get(&entry_key(rel, &entry.sha256), None).await? {
+                    GetResponse::Found { bytes, .. } => bytes,
+                    _ => {
+                        skipped = true;
+                        continue;
+                    }
+                },
+            };
+            entries.push((rel.clone(), bytes));
+        }
+        // A mirror missing an entry must not be recorded as current, or the
+        // next sync would never retry the missing page.
+        let fp = if skipped {
+            fingerprint(
+                manifest
+                    .entries
+                    .iter()
+                    .filter(|(rel, _)| !is_mirrored(rel) || entries.iter().any(|(r, _)| r == *rel))
+                    .map(|(rel, e)| (rel.as_str(), e.sha256.as_str())),
+            )
+        } else {
+            fp
+        };
+        self.store.publish_mirror(&build(fp, &entries)).await
+    }
+
     /// Full sync (spec §3): pull, resolve conflicts into conflict copies,
     /// push, all under a bounded manifest compare-and-swap loop. Used by
     /// `ninox brain index` and `ninox brain sync`.
@@ -210,6 +260,7 @@ impl BrainSync {
                 state.generation = manifest.generation;
                 state.last_check_unix = now;
                 state.save(&self.brain_path)?;
+                self.publish_wiki_mirror(&manifest).await;
                 return Ok(report);
             }
 
@@ -239,6 +290,7 @@ impl BrainSync {
                     state.generation = manifest.generation;
                     state.last_check_unix = now;
                     state.save(&self.brain_path)?;
+                    self.publish_wiki_mirror(&manifest).await;
                     return Ok(report);
                 }
                 PutOutcome::PreconditionFailed => {
@@ -330,7 +382,50 @@ mod tests {
     use tempfile::tempdir;
 
     fn cfg(ttl: u64) -> SyncToml {
-        SyncToml { remote: "s3://bucket/prefix".into(), endpoint: None, region: None, cache_ttl_secs: ttl }
+        SyncToml { remote: "s3://bucket/prefix".into(), endpoint: None, region: None, cache_ttl_secs: ttl, wiki_pages: true }
+    }
+
+    #[tokio::test]
+    async fn a_mirror_missing_an_entry_is_not_recorded_as_current() {
+        use crate::brain_sync::store::{GetResponse, PutOutcome, RemoteStore};
+        use std::sync::Mutex;
+        struct Recording(InMemoryRemoteStore, Arc<Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl RemoteStore for Recording {
+            async fn get(&self, k: &str, i: Option<&str>) -> Result<GetResponse> {
+                self.0.get(k, i).await
+            }
+            async fn put(&self, k: &str, b: Vec<u8>) -> Result<String> {
+                self.0.put(k, b).await
+            }
+            async fn put_if_match(&self, k: &str, b: Vec<u8>, e: Option<&str>) -> Result<PutOutcome> {
+                self.0.put_if_match(k, b, e).await
+            }
+            async fn mirror_is_current(&self, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+            async fn publish_mirror(&self, m: &wiki_mirror::Mirror) -> Result<()> {
+                self.1.lock().unwrap().push(m.fingerprint.clone());
+                Ok(())
+            }
+        }
+        let dir = tempdir().unwrap();
+        let present = b"# present\n";
+        fs::create_dir_all(dir.path().join("repos")).unwrap();
+        fs::write(dir.path().join("repos/present.md"), present).unwrap();
+        let entry = |body: &[u8]| ManifestEntry { sha256: sha256_hex(body), size: body.len() as u64, updated_by: "t".into(), updated_at: "2026-07-22T00:00:00Z".into() };
+        let mut manifest = Manifest::empty();
+        manifest.entries.insert("repos/present.md".into(), entry(present));
+        manifest.entries.insert("repos/lost.md".into(), entry(b"# lost\n"));
+        let published = Arc::new(Mutex::new(Vec::new()));
+        let sync = BrainSync::new(dir.path().to_path_buf(), cfg(0), Arc::new(Recording(InMemoryRemoteStore::default(), published.clone())));
+
+        sync.try_publish_wiki_mirror(&manifest).await.unwrap();
+
+        let full = wiki_mirror::fingerprint(manifest.entries.iter().map(|(r, e)| (r.as_str(), e.sha256.as_str())));
+        let got = published.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_ne!(got[0], full, "a partial mirror must not carry the full fingerprint");
     }
 
     #[tokio::test]
@@ -342,7 +437,7 @@ mod tests {
     #[tokio::test]
     async fn for_brain_rejects_non_s3_remote() {
         let dir = tempdir().unwrap();
-        SyncToml { remote: "ftp://nope".into(), endpoint: None, region: None, cache_ttl_secs: 0 }
+        SyncToml { remote: "ftp://nope".into(), endpoint: None, region: None, cache_ttl_secs: 0, wiki_pages: true }
             .save(dir.path())
             .unwrap();
         assert!(BrainSync::for_brain(dir.path()).await.is_err());
@@ -768,7 +863,7 @@ mod tests {
         // open_synced must still return a working local BrainIndex.
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.md"), "# A").unwrap();
-        SyncToml { remote: "ftp://invalid".into(), endpoint: None, region: None, cache_ttl_secs: 0 }
+        SyncToml { remote: "ftp://invalid".into(), endpoint: None, region: None, cache_ttl_secs: 0, wiki_pages: true }
             .save(dir.path())
             .unwrap();
         let brain = open_synced(dir.path(), None).await.unwrap();

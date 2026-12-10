@@ -1,5 +1,5 @@
 //! Cleans a PR/Marginalia review comment body before markdown rendering
-//! (MLOPS-5339 slice 5 item 1) — bodies from GitHub review sync frequently
+//! (PROJ-5339 slice 5 item 1) — bodies from GitHub review sync frequently
 //! carry an `<!-- linear-linkback -->` marker comment and a
 //! `<details><summary>…</summary>…</details>` ticket preview. An `<!--
 //! …-->` HTML comment needs no special handling here: `pulldown_cmark`
@@ -202,8 +202,8 @@ mod tests {
 
     #[test]
     fn plain_text_keeps_a_links_visible_text_and_drops_its_url() {
-        let out = plain_text("See [MLOPS-1234 Fix the thing](https://linear.app/example/issue/MLOPS-1234/x) for context.");
-        assert_eq!(out, "See MLOPS-1234 Fix the thing for context.");
+        let out = plain_text("See [PROJ-1234 Fix the thing](https://tracker.example.com/issue/PROJ-1234/x) for context.");
+        assert_eq!(out, "See PROJ-1234 Fix the thing for context.");
     }
 
     #[test]
@@ -221,17 +221,17 @@ mod tests {
     #[test]
     fn plain_text_still_collapses_a_details_block_like_clean_comment_markdown() {
         let out = plain_text(
-            "<details><summary><a href=\"https://linear.app/x\">MLOPS-1234 Some title</a></summary>\n\nhidden body\n</details>",
+            "<details><summary><a href=\"https://tracker.example.com/x\">PROJ-1234 Some title</a></summary>\n\nhidden body\n</details>",
         );
-        assert_eq!(out, "MLOPS-1234 Some title");
+        assert_eq!(out, "PROJ-1234 Some title");
     }
 
     #[test]
     fn collapses_a_details_block_to_its_summary_text() {
         let out = clean_comment_markdown(
-            "<details><summary><a href=\"https://linear.app/x\">MLOPS-1234 Some title</a></summary>\n\nhidden body that should not appear\n</details>",
+            "<details><summary><a href=\"https://tracker.example.com/x\">PROJ-1234 Some title</a></summary>\n\nhidden body that should not appear\n</details>",
         );
-        assert!(out.contains("MLOPS-1234 Some title"));
+        assert!(out.contains("PROJ-1234 Some title"));
         assert!(!out.contains("hidden body"));
         assert!(!out.contains("<details"));
         assert!(!out.contains("<summary"));
@@ -262,14 +262,14 @@ mod tests {
     #[test]
     fn the_regression_example_collapses_details_and_keeps_the_heading() {
         let out = clean_comment_markdown(
-            "<!-- linear-linkback -->\n<details><summary><a href=\"https://linear.app/example/issue/MLOPS-1234/x\">MLOPS-1234 Fix the thing</a></summary>\n\nlinked body\n</details>\n\n## Why\nThe actual review comment.",
+            "<!-- linear-linkback -->\n<details><summary><a href=\"https://tracker.example.com/issue/PROJ-1234/x\">PROJ-1234 Fix the thing</a></summary>\n\nlinked body\n</details>\n\n## Why\nThe actual review comment.",
         );
         // The leading HTML comment is deliberately left alone here — it's a
         // single-line HTML block that the downstream markdown renderer
         // already drops cleanly on its own (see this module's doc comment).
         assert!(!out.contains("<details"));
         assert!(!out.contains("<a href"));
-        assert!(out.contains("MLOPS-1234 Fix the thing"));
+        assert!(out.contains("PROJ-1234 Fix the thing"));
         assert!(out.contains("## Why"));
         assert!(out.contains("The actual review comment."));
     }

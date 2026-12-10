@@ -1,6 +1,5 @@
 //! File-based reply channel from an orchestrator back to a running TUI's
-//! "ninox prompt" (see `docs/superpowers/specs/
-//! 2026-10-21-fleet-overview-ui-vision-design.md`, "The ninox prompt").
+//! "ninox prompt".
 //!
 //! One short-lived JSON file per outstanding prompt at
 //! `{sessions_dir}/prompt_replies/{reply_to}.json`, written by `ninox

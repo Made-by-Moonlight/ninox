@@ -1,6 +1,5 @@
 //! Session self-identification (`ninox whoami`) — a live projection of "what
-//! am I", rebuilt fresh from the store on every call, never cached. See
-//! `docs/superpowers/specs/2026-10-05-session-self-identification-design.md`.
+//! am I", rebuilt fresh from the store on every call, never cached.
 //!
 //! Caller resolution mostly inherits worker-grade trust (spec §4):
 //! [`worker_status::resolve_session_id`]'s env-var-then-cwd-ancestor match is

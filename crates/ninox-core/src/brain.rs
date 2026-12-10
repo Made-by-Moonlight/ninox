@@ -190,8 +190,8 @@ mod title_tests {
 
     #[test]
     fn display_title_prefers_the_bodys_first_h1_over_the_frontmatter_name() {
-        let e = entry("2026-q3-mlops-okrs", "# 2026-Q3 MLOps OKRs — source of truth\n\nBody text.");
-        assert_eq!(display_title(&e), "2026-Q3 MLOps OKRs — source of truth");
+        let e = entry("2026-q3-team-okrs", "# 2026-Q3 Team OKRs — source of truth\n\nBody text.");
+        assert_eq!(display_title(&e), "2026-Q3 Team OKRs — source of truth");
     }
 
     #[test]
@@ -438,12 +438,12 @@ mod filter_tests {
         a.repos = vec!["ninox".to_string()];
         a.tags = vec!["lifecycle".to_string()];
         let mut b = entry("b.md", "decision", "B");
-        b.repos = vec!["bellhop".to_string()];
+        b.repos = vec!["widgets".to_string()];
         let entries = vec![a, b];
 
         assert_eq!(visible_entries(&entries, &[], None, Some("ninox"), None, "", BrainSort::Recent).len(), 1);
         assert_eq!(visible_entries(&entries, &[], None, None, Some("lifecycle"), "", BrainSort::Recent).len(), 1);
-        assert_eq!(visible_entries(&entries, &[], None, Some("bellhop"), Some("lifecycle"), "", BrainSort::Recent).len(), 0);
+        assert_eq!(visible_entries(&entries, &[], None, Some("widgets"), Some("lifecycle"), "", BrainSort::Recent).len(), 0);
     }
 
     #[test]
@@ -499,7 +499,7 @@ mod filter_tests {
         let mut b = entry("b.md", "x", "B");
         b.repos = vec!["ninox".to_string()];
         let mut c = entry("c.md", "x", "C");
-        c.repos = vec!["bellhop".to_string()];
+        c.repos = vec!["widgets".to_string()];
         let mut d = entry("d.md", "x", "D");
         d.repos = vec!["archipelago".to_string()];
         let entries = [a, b, c, d];
@@ -769,11 +769,11 @@ mod graph_tests {
         let mut b = entry("b.md");
         b.repos = vec!["ninox".to_string()];
         let mut c = entry("c.md");
-        c.repos = vec!["bellhop".to_string()];
+        c.repos = vec!["widgets".to_string()];
         let bubbles = cluster_by_repo(&[a, b, c]);
         assert_eq!(bubbles[0].label, "ninox");
         assert_eq!(bubbles[0].count, 2);
-        assert_eq!(bubbles[1].label, "bellhop");
+        assert_eq!(bubbles[1].label, "widgets");
         assert_eq!(bubbles[1].count, 1);
     }
 
@@ -787,7 +787,7 @@ mod graph_tests {
     #[test]
     fn cluster_by_repo_counts_a_multi_repo_entry_in_each_of_its_repos() {
         let mut a = entry("a.md");
-        a.repos = vec!["ninox".to_string(), "bellhop".to_string()];
+        a.repos = vec!["ninox".to_string(), "widgets".to_string()];
         let bubbles = cluster_by_repo(&[a]);
         assert_eq!(bubbles.len(), 2);
         assert!(bubbles.iter().all(|b| b.count == 1));
@@ -1380,10 +1380,14 @@ fn merge_unique(items: Vec<BrainEntry>, ranked: &mut Vec<BrainEntry>, seen: &mut
 /// predicate it can apply across catalogue boundaries, where there's no
 /// shared SQLite connection to run a join against.
 pub fn link_target_matches(target: &str, entry: &BrainEntry) -> bool {
-    target == entry.name
-        || target == entry.id
-        || stem_of(target) == stem_of(&entry.id)
-        || stem_of(target) == entry.name
+    link_target_matches_id_name(target, &entry.id, &entry.name)
+}
+
+/// [`link_target_matches`] for callers that only have an entry's `id` (its
+/// path relative to the brain) and `name` (frontmatter `name`, else the
+/// file stem).
+pub fn link_target_matches_id_name(target: &str, id: &str, name: &str) -> bool {
+    target == name || target == id || stem_of(target) == stem_of(id) || stem_of(target) == name
 }
 
 // ---------------------------------------------------------------------------

@@ -9,7 +9,7 @@ use iced::{
     Alignment, Background, Border, Element, Length, Padding,
 };
 
-use ninox_core::types::{MachineHealth, OrchestratorId, SessionStatus};
+use ninox_core::types::{ActivityState, GateCheck, MachineHealth, OrchestratorId, Session, SessionStatus};
 
 use super::tokens;
 use crate::components::pr_chip;
@@ -24,7 +24,7 @@ pub(crate) const RAIL_WIDTH: f32 = 44.0;
 
 /// Sessions belonging to no orchestrator and not an orchestrator's own
 /// bookkeeping session — the tree's "Standalone" section. Never the
-/// prompt-agent singleton (MLOPS-5415) either: same exclusion as Fleet's
+/// prompt-agent singleton either: same exclusion as Fleet's
 /// "Unparented sessions" island and the Board's counts
 /// (`worker_type::is_prompt_agent_session`), since this is the identical
 /// "unparented" predicate applied to a different view of the same data.
@@ -33,10 +33,6 @@ pub(crate) fn standalone_sessions(app: &App) -> impl Iterator<Item = &ninox_core
         .values()
         .filter(|w| w.orchestrator_id.is_none() && !app.orchestrators.iter().any(|o| o.id == w.id))
         .filter(|w| !ninox_core::worker_type::is_prompt_agent_session(w))
-}
-
-fn repo_short(repo: &str) -> &str {
-    repo.rsplit('/').next().unwrap_or(repo)
 }
 
 /// Clips `s` to at most `max_chars`, whole, with an ellipsis — a tree row
@@ -148,14 +144,125 @@ fn name_for_budget(name: &str, max_chars: usize) -> String {
     pr_chip::ellipsize(name, max_chars)
 }
 
-/// A worker row inside its orchestrator's tree skips a repo label that only
-/// repeats the orchestrator's own name.
-fn own_tree_right<'a>(repo: &'a str, orchestrator_name: &str) -> &'a str {
-    if repo.eq_ignore_ascii_case(orchestrator_name) { "" } else { repo }
+/// Why a session is pinned under "Needs you" — same conditions as the TUI
+/// sidebar: a terminal status never needs you.
+fn need_reason(s: &Session) -> Option<&'static str> {
+    if s.status.is_terminal() {
+        return None;
+    }
+    if s.activity == ActivityState::Blocked {
+        return Some("blocked");
+    }
+    (s.status == SessionStatus::CiFailed).then_some("CI failed")
 }
 
-fn worker_count_label(count: usize) -> String {
-    if count == 1 { "1 worker".to_string() } else { format!("{count} workers") }
+/// "3m", "2h", "1d" since `t_ms`; `None` for a time too early to be real.
+fn age_label(now_ms: i64, t_ms: i64) -> Option<String> {
+    if t_ms < 1_000_000_000_000 {
+        return None;
+    }
+    let s = ((now_ms - t_ms) / 1000).max(0);
+    Some(match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86_399 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    })
+}
+
+/// "1 working · 4 idle", falling back to glyphs ("●1 ○4") when the words
+/// would not fit the row's right label.
+fn group_summary(workers: &[&Session]) -> String {
+    let live = |s: &&&Session| !s.status.is_terminal();
+    let working = |s: &&&Session| {
+        s.activity == ActivityState::Working
+            || (s.activity == ActivityState::Unknown && matches!(s.status, SessionStatus::Spawning | SessionStatus::Working))
+    };
+    let blocked = workers.iter().filter(live).filter(|s| s.activity == ActivityState::Blocked).count();
+    let working_n = workers.iter().filter(live).filter(|s| s.activity != ActivityState::Blocked).filter(working).count();
+    let ended = workers.iter().filter(|s| s.status.is_terminal()).count();
+    let idle = workers.iter().filter(live).count() - blocked - working_n;
+    let parts: Vec<(usize, &str, &str)> =
+        [(blocked, "blocked", "◉"), (working_n, "working", "●"), (idle, "idle", "○"), (ended, "ended", "⊘")]
+            .into_iter()
+            .filter(|(n, ..)| *n > 0)
+            .collect();
+    if parts.is_empty() {
+        return "no workers".to_string();
+    }
+    let long = parts.iter().map(|(n, w, _)| format!("{n} {w}")).collect::<Vec<_>>().join(" · ");
+    if long.chars().count() <= RIGHT_LABEL_MAX_CHARS {
+        return long;
+    }
+    parts.iter().map(|(n, _, g)| format!("{g}{n}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Most characters of right-hand metadata a session row carries.
+const META_MAX_CHARS: usize = 22;
+
+/// Name characters a Needs-you row protects before its reason shortens.
+const NEEDS_YOU_NAME_MIN_CHARS: usize = 16;
+
+fn short_reason(reason: &str) -> &str {
+    match reason {
+        "CI failed" => "CI ✗",
+        "blocked" => "!",
+        other => other,
+    }
+}
+
+/// Name characters a row protects from its metadata.
+const NAME_MIN_CHARS: usize = 12;
+
+/// A session row's right-hand pieces, most important first, dropped from the
+/// back until they fit `META_MAX_CHARS`: why it is pinned (`reason`) or its
+/// end state, the PR and CI (`show_pr` — rows with PR chips already carry it),
+/// age, cost.
+fn row_meta(s: &Session, now_ms: i64, reason: Option<&str>, show_pr: bool) -> Vec<(String, iced::Color)> {
+    let mut pieces: Vec<(String, iced::Color)> = Vec::new();
+    if let Some(r) = reason {
+        pieces.push((r.to_string(), tokens::AMBER));
+    } else if s.status.is_terminal() {
+        let word = match s.status {
+            SessionStatus::Interrupted => "paused",
+            SessionStatus::Done => "done",
+            _ => "ended",
+        };
+        pieces.push((word.to_string(), tokens::DIM2));
+    }
+    if let (true, Some(n)) = (show_pr, s.pr_number) {
+        let (glyph, color) = match s.gate_status.as_ref().map(|g| &g.ci) {
+            Some(GateCheck::Passing) => (" ✓", tokens::GREEN),
+            Some(GateCheck::Failing) => (" ✗", tokens::RED),
+            Some(GateCheck::Pending) => (" ◌", tokens::DIM2),
+            _ => ("", tokens::DIM),
+        };
+        pieces.push((format!("#{n}{glyph}"), color));
+    }
+    let seen = s.activity_since.or((s.started_at > 0).then_some(s.started_at));
+    if let Some(age) = seen.and_then(|t| age_label(now_ms, t)) {
+        pieces.push((age, tokens::DIM2));
+    }
+    if s.cost_usd >= 0.005 {
+        pieces.push((format!("${:.2}", s.cost_usd), tokens::DIM2));
+    }
+    let width = |p: &[(String, iced::Color)]| p.iter().map(|(t, _)| t.chars().count()).sum::<usize>() + 2 * p.len().saturating_sub(1);
+    while width(&pieces) > META_MAX_CHARS && pieces.len() > 1 {
+        pieces.pop();
+    }
+    pieces
+}
+
+/// Sessions pinned under "Needs you": blocked first, then CI failures.
+fn needs_you_sessions(app: &App) -> Vec<(&Session, &'static str)> {
+    let mut v: Vec<(&Session, &'static str)> = app
+        .sessions
+        .values()
+        .filter(|s| !ninox_core::worker_type::is_prompt_agent_session(s))
+        .filter_map(|s| need_reason(s).map(|r| (s, r)))
+        .collect();
+    v.sort_by(|(a, ra), (b, rb)| (*ra != "blocked").cmp(&(*rb != "blocked")).then_with(|| a.name.cmp(&b.name)));
+    v
 }
 
 fn unread_badge_text(count: u64) -> String {
@@ -167,6 +274,7 @@ fn connection_label(health: Option<MachineHealth>) -> &'static str {
         Some(MachineHealth::Connected) | None => "connected",
         Some(MachineHealth::Reconnecting) => "reconnecting…",
         Some(MachineHealth::Unreachable) => "unreachable",
+        Some(MachineHealth::NeedsRepair) => "needs repair",
     }
 }
 
@@ -175,6 +283,7 @@ fn connection_dot_color(health: Option<MachineHealth>) -> iced::Color {
         Some(MachineHealth::Connected) | None => tokens::GREEN,
         Some(MachineHealth::Reconnecting) => tokens::AMBER,
         Some(MachineHealth::Unreachable) => tokens::RED,
+        Some(MachineHealth::NeedsRepair) => tokens::RED,
     }
 }
 
@@ -336,31 +445,41 @@ fn rail<'a>(app: &'a App, islands: Option<&[ninox_overview::islands::Island]>) -
         .into()
 }
 
-/// An orchestrator row's click target: opens its island into the full-card
-/// view (MLOPS-5339 slice 3 entry point "click an orchestrator row in the
-/// tree"), switching to the Fleet tab if needed. Falls back to
-/// `NavigateSession` if the orchestrator can't be found in any island
-/// (shouldn't happen — every orchestrator belongs to its own or a parent's
-/// island).
-fn orchestrator_select_message(islands: Option<&[ninox_overview::islands::Island]>, id: &OrchestratorId) -> Message {
-    islands
-        .and_then(|islands| ninox_overview::nav::owning_island(islands, id))
-        .map(Message::FleetOpenIsland)
-        .unwrap_or_else(|| Message::NavigateSession(id.clone()))
+/// A session row's click target: its session page, with the terminal
+/// focused (`Message::NavigateSession`). The Fleet view stays reachable from
+/// its own tab, island headers and cards.
+/// Where a worker row's name starts, so its status line sits under it.
+const STATUS_NAME_INDENT_PX: f32 = 16.0;
+/// Sans 10px, on average; rows are cut by characters like the name is.
+const STATUS_CHAR_PX: f32 = 5.4;
+
+/// The dimmed one-line status under a live worker's row; clicking it opens
+/// the session like its row does. `None` for finished sessions.
+pub(crate) fn status_line_row<'a>(app: &'a App, s: &Session, indented: bool, now_ms: i64) -> Option<Element<'a, Message>> {
+    if s.status.is_terminal() {
+        return None;
+    }
+    let line = ninox_core::status_line::session_status_line(s, app.session_tasks.get(&s.id), now_ms);
+    let left = if indented { 34.0 } else { 14.0 } + STATUS_NAME_INDENT_PX;
+    let max = ((EXPANDED_WIDTH - left - 16.0) / STATUS_CHAR_PX).max(8.0) as usize;
+    let shown = truncate_chars(&line.text, max);
+    let truncated = shown != line.text;
+    let label: Element<Message> = text(shown)
+        .size(10)
+        .font(crate::style::SANS)
+        .color(tokens::DIM2)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .into();
+    let button = button(label)
+        .on_press(session_select_message(&s.id))
+        .style(|_t, _status| button::Style { background: None, text_color: tokens::DIM2, ..Default::default() })
+        .padding(Padding { top: 0.0, right: 0.0, bottom: 3.0, left })
+        .width(Length::Fill);
+    Some(if truncated { hover_tip(button.into(), line.text) } else { button.into() })
 }
 
-/// A worker (or standalone session) row's click target: opens its owning
-/// island with that node selected (MLOPS-5339 slice 3 entry point "click a
-/// worker row in the tree"). Every session belongs to some island — its
-/// orchestrator's, or the shared Unparented group for a standalone one
-/// (`FleetNav::open_node` resolves both, see its own tests) — so this only
-/// falls back to `NavigateSession` if `islands` itself hasn't been computed
-/// (we're not on a view that threads it through).
-fn node_select_message(islands: Option<&[ninox_overview::islands::Island]>, id: &str) -> Message {
-    match islands.and_then(|islands| ninox_overview::nav::owning_island(islands, id)) {
-        Some(_) => Message::FleetOpenNode(id.to_string()),
-        None => Message::NavigateSession(id.to_string()),
-    }
+fn session_select_message(id: &str) -> Message {
+    Message::NavigateSession(id.to_string())
 }
 
 fn expanded<'a>(app: &'a App, fleet_islands: Option<&[ninox_overview::islands::Island]>) -> Element<'a, Message> {
@@ -385,6 +504,38 @@ fn expanded<'a>(app: &'a App, fleet_islands: Option<&[ninox_overview::islands::I
         Space::new(0, 10).into(),
     ];
 
+    let now_ms = lifecycle_status::now_millis();
+    let needs = needs_you_sessions(app);
+    if !needs.is_empty() {
+        items.push(
+            row![
+                container(Space::new(0, 0)).width(6).height(6).style(|_| container::Style {
+                    background: Some(Background::Color(tokens::AMBER)),
+                    border: Border { radius: 3.0.into(), ..Default::default() },
+                    ..Default::default()
+                }),
+                text("NEEDS YOU").size(10.5).font(crate::style::SANS_BOLD).color(tokens::AMBER),
+                Space::new(Length::Fill, 0),
+                text(needs.len().to_string()).size(10).font(crate::style::SANS).color(tokens::DIM2),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .padding(Padding { top: 0.0, right: 10.0, bottom: 2.0, left: 10.0 })
+            .into(),
+        );
+        for (w, reason) in needs {
+            items.push(tree_row(
+                app, &w.id, &w.name, "",
+                Some(&w.status), app.unread_messages.get(w.id.as_str()).copied().unwrap_or(0), false, false, None, None,
+                session_select_message(&w.id),
+                false,
+                row_meta(w, now_ms, Some(reason), !app.session_prs.contains_key(&w.id)),
+            ));
+        }
+        items.push(Space::new(0, 8).into());
+    }
+
+    let mut first_orchestrator = true;
     for group in group_by_machine(app) {
         let is_remote = group.health.is_some() || !matches!(group.label.as_str(), "This machine");
         if is_remote {
@@ -418,12 +569,16 @@ fn expanded<'a>(app: &'a App, fleet_islands: Option<&[ninox_overview::islands::I
         }
 
         for orch in &group.orchestrators {
-            let is_expanded = app.sidebar.expanded_orchestrators.contains(orch.id.as_str());
-            let worker_count = app
+            if !std::mem::take(&mut first_orchestrator) {
+                items.push(Space::new(0, 10).into());
+            }
+            let is_expanded = !app.sidebar.collapsed_orchestrators.contains(orch.id.as_str());
+            let mut workers: Vec<_> = app
                 .sessions
                 .values()
                 .filter(|w| w.orchestrator_id.as_deref() == Some(orch.id.as_str()))
-                .count();
+                .collect();
+            workers.sort_by(|a, b| a.name.cmp(&b.name));
             // "Selecting an orchestrator row highlights it" (round-1
             // feedback, item 3) — true once its island is the selected one,
             // which also covers Esc-return-to-Fleet preserving the
@@ -435,31 +590,28 @@ fn expanded<'a>(app: &'a App, fleet_islands: Option<&[ninox_overview::islands::I
                 app,
                 &orch.id,
                 &orch.name,
-                &worker_count_label(worker_count),
+                &group_summary(&workers),
                 app.sessions.get(orch.id.as_str()).map(|se| &se.status),
                 app.unread_messages.get(orch.id.as_str()).copied().unwrap_or(0),
                 true,
                 false,
                 Some((orch.id.clone(), is_expanded)),
                 Some(Message::DeleteAsk(orch.id.clone())),
-                orchestrator_select_message(fleet_islands, &orch.id),
+                session_select_message(&orch.id),
                 fleet_selected,
+                Vec::new(),
             ));
             if is_expanded {
-                let mut workers: Vec<_> = app
-                    .sessions
-                    .values()
-                    .filter(|w| w.orchestrator_id.as_deref() == Some(orch.id.as_str()))
-                    .collect();
-                workers.sort_by(|a, b| a.name.cmp(&b.name));
                 for w in workers {
                     items.push(tree_row(
-                        app, &w.id, &w.name, own_tree_right(repo_short(&w.repo), &orch.name),
-                        Some(&w.status), 0, false, true, None,
+                        app, &w.id, &w.name, "",
+                        Some(&w.status), app.unread_messages.get(w.id.as_str()).copied().unwrap_or(0), false, true, None,
                         Some(Message::DeleteAsk(w.id.clone())),
-                        node_select_message(fleet_islands, &w.id),
+                        session_select_message(&w.id),
                         false,
+                        row_meta(w, now_ms, None, !app.session_prs.contains_key(&w.id)),
                     ));
+                    items.extend(status_line_row(app, w, true, now_ms));
                 }
             }
         }
@@ -476,12 +628,14 @@ fn expanded<'a>(app: &'a App, fleet_islands: Option<&[ninox_overview::islands::I
     }
     for w in standalone {
         items.push(tree_row(
-            app, &w.id, &w.name, repo_short(&w.repo),
-            Some(&w.status), 0, false, false, None,
+            app, &w.id, &w.name, "",
+            Some(&w.status), app.unread_messages.get(w.id.as_str()).copied().unwrap_or(0), false, false, None,
             Some(Message::DeleteAsk(w.id.clone())),
-            node_select_message(fleet_islands, &w.id),
+            session_select_message(&w.id),
             false,
+            row_meta(w, now_ms, None, !app.session_prs.contains_key(&w.id)),
         ));
+        items.extend(status_line_row(app, w, false, now_ms));
     }
 
     container(scrollable(column(items).width(Length::Fill)).height(Length::Fill))
@@ -533,6 +687,7 @@ fn tree_row<'a>(
     remove: Option<Message>,
     on_select: Message,
     fleet_selected: bool,
+    meta: Vec<(String, iced::Color)>,
 ) -> Element<'a, Message> {
     let is_active = fleet_selected
         || matches!(&app.view, View::SessionDetail { session_id, .. } if session_id == id);
@@ -573,12 +728,31 @@ fn tree_row<'a>(
     let name_font = crate::style::SANS;
     let left_pad = if indented { 34.0 } else { 14.0 };
 
+    let ended = status.is_some_and(|st| matches!(st, SessionStatus::Done | SessionStatus::Terminated));
     // Everything in the row that isn't the name or its secondary labels:
     // container insets, dot, remove ×, chevron, unread badge, scrollbar.
     let fixed_px = 6.0 + 8.0 + left_pad + 16.0 + 10.0
         + if remove.is_some() { 24.0 } else { 0.0 }
         + if chevron_toggle.is_some() { 26.0 } else { 0.0 }
         + if unread > 0 { 24.0 } else { 0.0 };
+    // The name keeps at least `NAME_MIN_CHARS` before metadata, dropped from
+    // the back (the first piece, the row's reason or end state, goes last).
+    let mut meta = meta;
+    let meta_px = |m: &[(String, iced::Color)]| -> f32 {
+        m.iter().map(|(t, _)| t.chars().count() as f32 * RIGHT_CHAR_PX + SECONDARY_GAP_PX).sum()
+    };
+    let needs_you_row = meta.first().is_some_and(|(_, c)| *c == tokens::AMBER);
+    let floor_chars = if needs_you_row { NEEDS_YOU_NAME_MIN_CHARS } else { NAME_MIN_CHARS };
+    let name_floor_px = name.chars().count().min(floor_chars) as f32 * NAME_CHAR_PX;
+    while meta.len() > 1 && EXPANDED_WIDTH - fixed_px - meta_px(&meta) < name_floor_px {
+        meta.pop();
+    }
+    if EXPANDED_WIDTH - fixed_px - meta_px(&meta) < name_floor_px {
+        if let Some(first) = meta.first_mut() {
+            first.0 = short_reason(&first.0).to_string();
+        }
+    }
+    let fixed_px = fixed_px + meta_px(&meta);
     let right_opt = Some(right).filter(|r| !r.is_empty());
     let session_prs = app.session_prs.get(id).map(Vec::as_slice).unwrap_or_default();
     let chip_max = pr_chip_budget(EXPANDED_WIDTH - fixed_px, name, session_prs);
@@ -610,7 +784,7 @@ fn tree_row<'a>(
                 text(shown_name)
                     .size(12)
                     .font(name_font)
-                    .color(if is_active || bold { tokens::TEXT } else { tokens::DIM })
+                    .color(if is_active || bold { tokens::TEXT } else if ended { tokens::DIM2 } else { tokens::DIM })
                     .wrapping(iced::widget::text::Wrapping::None),
             )
         .width(Length::Fill)
@@ -658,6 +832,12 @@ fn tree_row<'a>(
                 .color(tokens::DIM2)
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
+        );
+    }
+    for (piece, color) in meta {
+        nav_row_items.push(Space::new(SECONDARY_GAP_PX, 0).into());
+        nav_row_items.push(
+            text(piece).size(10).font(MONO).color(color).wrapping(iced::widget::text::Wrapping::None).into(),
         );
     }
     if let Some(full) = retention_full.as_deref() {
@@ -734,7 +914,7 @@ mod tests {
     fn pr_chips_yield_to_the_name_in_a_narrow_row() {
         use ninox_core::{pr_events::CiVerdict, session_prs::{PrState, SessionPr}};
         let pr = |n| SessionPr {
-            repo: "o/bellhop".into(), number: n, url: String::new(), title: String::new(), state: PrState::Open,
+            repo: "o/widgets".into(), number: n, url: String::new(), title: String::new(), state: PrState::Open,
             draft: false, ci: CiVerdict::None, passing: 0, failing: 0, pending: 0,
             changes_requested: false, approved: false, tracked: false,
         };
@@ -781,13 +961,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_count_label_pluralizes_correctly() {
-        assert_eq!(worker_count_label(0), "0 workers");
-        assert_eq!(worker_count_label(1), "1 worker");
-        assert_eq!(worker_count_label(2), "2 workers");
-    }
-
-    #[test]
     fn unread_badge_text_caps_at_two_digits() {
         assert_eq!(unread_badge_text(1), "1");
         assert_eq!(unread_badge_text(150), "99");
@@ -808,54 +981,18 @@ mod tests {
         assert_eq!(connection_label(Some(MachineHealth::Connected)), "connected");
     }
 
-    fn island_with(key: ninox_overview::islands::IslandKey, root: Option<&str>, member_ids: Vec<&str>) -> ninox_overview::islands::Island {
-        use ninox_overview::islands::{Island, IslandMember, IslandSummary};
-        use ninox_overview::status::MemberStatus;
-        Island {
-            key, name: "x".into(), root: root.map(String::from),
-            members: member_ids.into_iter().map(|id| IslandMember { id: id.into(), status: MemberStatus::Working }).collect(),
-            summary: IslandSummary::default(), machine: None, pending_request: false,
+    #[test]
+    fn orchestrator_and_worker_rows_open_the_session_page() {
+        for id in ["o", "w", "solo"] {
+            assert!(matches!(session_select_message(id), Message::NavigateSession(got) if got == id));
         }
-    }
-
-    #[test]
-    fn orchestrator_select_message_opens_its_island() {
-        let islands = vec![island_with(ninox_overview::islands::IslandKey::Root("o".into()), Some("o"), vec!["o", "w"])];
-        let msg = orchestrator_select_message(Some(&islands), &"o".to_string());
-        assert!(matches!(msg, Message::FleetOpenIsland(key) if key == ninox_overview::islands::IslandKey::Root("o".into())));
-    }
-
-    #[test]
-    fn orchestrator_select_message_falls_back_without_an_island() {
-        let msg = orchestrator_select_message(None, &"o".to_string());
-        assert!(matches!(msg, Message::NavigateSession(id) if id == "o"));
-    }
-
-    #[test]
-    fn node_select_message_opens_the_owning_island_for_a_known_worker() {
-        let islands = vec![island_with(ninox_overview::islands::IslandKey::Root("o".into()), Some("o"), vec!["o", "w"])];
-        let msg = node_select_message(Some(&islands), "w");
-        assert!(matches!(msg, Message::FleetOpenNode(id) if id == "w"));
-    }
-
-    #[test]
-    fn node_select_message_resolves_the_unparented_group_too() {
-        let islands = vec![island_with(ninox_overview::islands::IslandKey::Unparented, None, vec!["solo"])];
-        let msg = node_select_message(Some(&islands), "solo");
-        assert!(matches!(msg, Message::FleetOpenNode(id) if id == "solo"));
-    }
-
-    #[test]
-    fn node_select_message_falls_back_to_navigate_session_without_islands() {
-        let msg = node_select_message(None, "w");
-        assert!(matches!(msg, Message::NavigateSession(id) if id == "w"));
     }
 
     const DEFAULT_ROW_PX: f32 = EXPANDED_WIDTH - 90.0;
     const MIN_ROW_PX: f32 = 150.0 - 90.0;
     const LONG_NAMES: [&str; 3] = [
         "v1-orchestrator-pid-identity",
-        "v1-mlops-5339-gui-parity-b",
+        "v1-proj-5339-gui-parity-b",
         "2026-q4-lo5-r-d-multi-node-workloads-can-be-distributed-across-regions",
     ];
 
@@ -888,7 +1025,7 @@ mod tests {
 
     #[test]
     fn retention_goes_compact_before_it_goes_away() {
-        let name = "v1-mlops-5339-gui";
+        let name = "v1-proj-5339-gui";
         let plan = row_label_plan(DEFAULT_ROW_PX, name, None, Some("Removing in 4d"));
         assert_ne!(plan.retention, RetentionForm::Full);
         assert!(name.chars().count() <= plan.name_max_chars);
@@ -917,7 +1054,7 @@ mod tests {
 
     #[test]
     fn the_repo_label_outlasts_the_retention_label() {
-        let (name, right, retention) = ("v1-mlops-5339-gui", Some("ninox"), Some("Removing in 4d"));
+        let (name, right, retention) = ("v1-proj-5339-gui", Some("ninox"), Some("Removing in 4d"));
         let plan = row_label_plan(DEFAULT_ROW_PX, name, right, retention);
         assert!(plan.show_right || plan.retention == RetentionForm::Hidden, "repo dropped while retention remained: {plan:?}");
     }
@@ -928,9 +1065,57 @@ mod tests {
         assert_eq!(compact_retention("Removing shortly"), "<1m");
     }
 
+
+    fn sess(id: &str, status: SessionStatus, activity: ActivityState) -> Session {
+        Session { id: id.into(), name: id.into(), status, activity, ..crate::app::tests::pr_session(None, None, "o/r") }
+    }
+
     #[test]
-    fn own_tree_rows_skip_a_repo_label_that_repeats_the_orchestrator() {
-        assert_eq!(own_tree_right("ninox", "Ninox"), "");
-        assert_eq!(own_tree_right("enact", "Ninox"), "enact");
+    fn a_long_reason_shortens_only_after_the_other_pieces_are_shed() {
+        assert_eq!(short_reason("CI failed"), "CI ✗");
+        assert_eq!(short_reason("ended"), "ended");
+    }
+
+    #[test]
+    fn needs_you_is_blocked_activity_or_a_ci_failure_never_an_ended_session() {
+        assert_eq!(need_reason(&sess("a", SessionStatus::Working, ActivityState::Blocked)), Some("blocked"));
+        assert_eq!(need_reason(&sess("a", SessionStatus::CiFailed, ActivityState::Idle)), Some("CI failed"));
+        assert_eq!(need_reason(&sess("a", SessionStatus::Terminated, ActivityState::Blocked)), None);
+        assert_eq!(need_reason(&sess("a", SessionStatus::Working, ActivityState::Working)), None);
+    }
+
+    #[test]
+    fn group_summary_counts_working_idle_blocked_and_ended() {
+        let w = sess("w", SessionStatus::Working, ActivityState::Working);
+        let i = sess("i", SessionStatus::Working, ActivityState::Idle);
+        let e = sess("e", SessionStatus::Terminated, ActivityState::Idle);
+        assert_eq!(group_summary(&[&w, &i, &i, &i, &i]), "1 working · 4 idle");
+        assert_eq!(group_summary(&[]), "no workers");
+        assert_eq!(group_summary(&[&i, &e]), "1 idle · 1 ended");
+        let b = sess("b", SessionStatus::Working, ActivityState::Blocked);
+        assert_eq!(group_summary(&[&b, &w, &i, &e]), "◉1 ●1 ○1 ⊘1", "glyphs when the words would not fit");
+    }
+
+    #[test]
+    fn age_label_picks_the_largest_unit_and_rejects_implausible_times() {
+        let now = 1_793_302_252_000;
+        assert_eq!(age_label(now, now - 61_000).as_deref(), Some("1m"));
+        assert_eq!(age_label(now, now - 3 * 3_600_000).as_deref(), Some("3h"));
+        assert_eq!(age_label(now, now - 2 * 86_400_000).as_deref(), Some("2d"));
+        assert_eq!(age_label(now, 0), None);
+    }
+
+    #[test]
+    fn row_meta_leads_with_the_reason_then_pr_age_and_cost_and_sheds_from_the_back() {
+        let now = 1_793_302_252_000;
+        let mut s = sess("w", SessionStatus::CiFailed, ActivityState::Idle);
+        s.pr_number = Some(400);
+        s.started_at = now - 120_000;
+        s.cost_usd = 8.87;
+        let text = |m: Vec<(String, iced::Color)>| m.into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+        assert_eq!(text(row_meta(&s, now, Some("CI failed"), true)), ["CI failed", "#400", "2m"], "cost is shed first");
+        assert_eq!(text(row_meta(&s, now, None, false)), ["2m", "$8.87"], "chips carry the PR");
+        s.status = SessionStatus::Terminated;
+        assert_eq!(text(row_meta(&s, now, None, false))[0], "ended");
     }
 }

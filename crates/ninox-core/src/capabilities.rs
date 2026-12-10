@@ -407,7 +407,7 @@ pub const REGISTRY: &[Capability] = &[
         hook: None,
     },
     // Both audiences: an orchestrator defines/curates types for its fleet,
-    // and a worker (in particular MLOPS-5415's prompt agent) is expected to
+    // and a worker (in particular PROJ-5415's prompt agent) is expected to
     // define types through this CLI on the user's behalf — see the
     // worker-types-backend design spec.
     Capability {
@@ -415,6 +415,22 @@ pub const REGISTRY: &[Capability] = &[
         audience: Audience::Both,
         orchestrator_md: Some(include_str!("../skills/orchestrator/worker-type.md")),
         worker_md: Some(include_str!("../skills/worker/worker-type.md")),
+        enabled: |_| true,
+        hook: None,
+    },
+    Capability {
+        name: "grants",
+        audience: Audience::Both,
+        orchestrator_md: Some(include_str!("../skills/orchestrator/grants.md")),
+        worker_md: Some(include_str!("../skills/worker/grants.md")),
+        enabled: |_| true,
+        hook: None,
+    },
+    Capability {
+        name: "message-topic",
+        audience: Audience::Both,
+        orchestrator_md: Some(include_str!("../skills/orchestrator/message-topic.md")),
+        worker_md: Some(include_str!("../skills/worker/message-topic.md")),
         enabled: |_| true,
         hook: None,
     },
@@ -552,6 +568,8 @@ mod tests {
                 "user-request",
                 "ninox-prompt-reply",
                 "worker-type",
+                "grants",
+                "message-topic",
             ]
         );
         let worker: Vec<_> = for_audience(Audience::Worker).map(|c| c.name).collect();
@@ -559,7 +577,7 @@ mod tests {
             worker,
             vec![
                 "disk-full", "brain", "watch-pr", "finish-task", "worker-status", "fleet-recovery", "restart-session",
-                "pr-watch-enforcement", "whoami", "user-request", "worker-type",
+                "pr-watch-enforcement", "whoami", "user-request", "worker-type", "grants", "message-topic",
             ]
         );
     }

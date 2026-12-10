@@ -732,20 +732,21 @@ mod tests {
     #[test]
     fn homebrew_shim_tracks_the_active_keg() {
         let dir = tempfile::tempdir().unwrap();
-        let keg = dir.path().join("Cellar/ninox-gui/1.0");
+        let root = dir.path().canonicalize().unwrap();
+        let keg = root.join("Cellar/ninox-gui/1.0");
         std::fs::create_dir_all(keg.join("bin")).unwrap();
         let exe = keg.join("bin/ninox-gui");
         std::fs::write(&exe, "binary").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::create_dir_all(dir.path().join("opt")).unwrap();
-        let opt = dir.path().join("opt/ninox-gui");
+        std::fs::create_dir_all(root.join("opt")).unwrap();
+        let opt = root.join("opt/ninox-gui");
         std::os::unix::fs::symlink(&keg, &opt).unwrap();
         assert_eq!(super::stable_shim_target(&exe), opt.join("bin/ninox-gui"));
-        let shim = dir.path().join("ninox");
+        let shim = root.join("ninox");
         super::write_shim(&shim, &exe, "1.0.0").unwrap();
         assert!(super::self_shim_drift_hint_at(&shim, &exe, "1.1.0").is_none());
-        let other = dir.path().join("Cellar/ninox-gui/2.0/bin/ninox-gui");
+        let other = root.join("Cellar/ninox-gui/2.0/bin/ninox-gui");
         assert_eq!(super::stable_shim_target(&other), other);
         std::fs::create_dir_all(other.parent().unwrap()).unwrap();
         std::fs::write(&other, "new binary").unwrap();

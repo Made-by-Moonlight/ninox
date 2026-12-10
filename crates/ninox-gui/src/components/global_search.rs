@@ -94,7 +94,7 @@ impl GlobalSearchResults {
 
 /// Sessions matching `query` by name or one-line summary (case-insensitive)
 /// — never an orchestrator's own bookkeeping session, never the
-/// prompt-agent singleton (MLOPS-5415; the GUI has no session page for it
+/// prompt-agent singleton (PROJ-5415; the GUI has no session page for it
 /// at all — see `app.rs`'s `NavigateSession` guard). An empty query matches
 /// everything, approximating "recent items" with no last-touched timestamp
 /// to actually sort by.

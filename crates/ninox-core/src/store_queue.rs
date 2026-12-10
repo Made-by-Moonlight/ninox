@@ -162,15 +162,16 @@ const ORCH_QUEUE_ENTRY: &str =
 /// counting a reservation twice once its spawn has written the row.
 fn running_in(conn: &Connection, location: Option<&str>) -> rusqlite::Result<usize> {
     let n: i64 = conn.query_row(
-        &format!("SELECT
+        &format!("WITH RECURSIVE {} SELECT
            (SELECT COUNT(*) FROM sessions
              WHERE status NOT IN ('done','terminated','interrupted')
                AND COALESCE(machine_id,'') = ?1
                AND NOT (id = ?2 AND COALESCE(worker_type,'') = ?3)
                AND id NOT IN (SELECT id FROM orchestrators)
+               AND id NOT IN (SELECT id FROM tree)
                AND id NOT IN (SELECT id FROM session_queue WHERE state = 'launching'))
          + (SELECT COUNT(*) FROM session_queue
-             WHERE state = 'launching' AND location = ?1 AND NOT {ORCH_QUEUE_ENTRY})"),
+             WHERE state = 'launching' AND location = ?1 AND NOT {ORCH_QUEUE_ENTRY})", super::archive::ARCHIVED_TREE),
         params![
             loc_key(location),
             crate::worker_type::PROMPT_SESSION_ID,
@@ -447,10 +448,11 @@ impl Store {
     pub fn running_orchestrator_count(&self, location: Option<&str>) -> Result<usize> {
         let conn = self.conn.lock().unwrap();
         let n: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM sessions
+            &format!("WITH RECURSIVE {} SELECT COUNT(*) FROM sessions
               WHERE status NOT IN ('done','terminated','interrupted')
                 AND COALESCE(machine_id,'') = ?1
-                AND id IN (SELECT id FROM orchestrators)",
+                AND id IN (SELECT id FROM orchestrators)
+                AND id NOT IN (SELECT id FROM tree)", super::archive::ARCHIVED_TREE),
             params![loc_key(location)],
             |r| r.get(0),
         )?;

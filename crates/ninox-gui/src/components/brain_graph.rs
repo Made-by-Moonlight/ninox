@@ -1254,7 +1254,7 @@ const CLUSTER_LABEL_CHAR_WIDTH_PX: f32 = 6.5;
 
 /// Clips `label (count)` to fit inside a bubble of `radius_px`, dropping the
 /// count first and then truncating the label with an ellipsis — fixes
-/// labels colliding into neighbouring bubbles ("rnd-eks-manifests (76)"
+/// labels colliding into neighbouring bubbles ("eks-manifests (76)"
 /// running into "ninox (71)") instead of just suppressing them outright.
 fn cluster_label_text(label: &str, count: usize, radius_px: f32) -> String {
     let usable_px = radius_px * 2.0 * 0.82;
@@ -2504,7 +2504,7 @@ mod tests {
 
     #[test]
     fn cluster_label_text_clips_long_labels_to_fit_the_bubble() {
-        let out = cluster_label_text("rnd-eks-manifests", 76, CLUSTER_LABEL_MIN_RADIUS_PX);
+        let out = cluster_label_text("eks-manifests", 76, CLUSTER_LABEL_MIN_RADIUS_PX);
         let usable_px = CLUSTER_LABEL_MIN_RADIUS_PX * 2.0 * 0.82;
         assert!((out.chars().count() as f32 * CLUSTER_LABEL_CHAR_WIDTH_PX) <= usable_px, "label must fit the bubble it's drawn on: {out:?}");
         assert!(out.contains('…'), "a clipped label should be marked as clipped: {out:?}");

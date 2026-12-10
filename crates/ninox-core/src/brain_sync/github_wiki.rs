@@ -1,5 +1,4 @@
 //! `RemoteStore` backed by a persistent local clone of a GitHub wiki repo.
-//! See `docs/superpowers/specs/2026-10-21-github-wiki-brain-backend-design.md`.
 //!
 //! Auth: no token is passed to `git` explicitly. Every shelled-out `git`
 //! invocation elsewhere in this codebase is purely local (worktree/commit/
@@ -13,6 +12,7 @@ use crate::brain_sync::{
     config::SyncToml,
     manifest::sha256_hex,
     store::{GetResponse, PutOutcome, RemoteStore},
+    wiki_mirror::{has_block, splice_block, strip_block, Mirror, EMPTY_BLOCK, MirrorMarker, MARKER_FILE},
 };
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
@@ -32,12 +32,12 @@ const MAX_PUSH_ATTEMPTS: u32 = 5;
 /// one of those within a single sync pass is wasted network chatter.
 const FETCH_DEBOUNCE: Duration = Duration::from_secs(1);
 
-/// A held cross-process lock older than this is assumed to belong to a
-/// crashed process rather than a slow one, and is reclaimed instead of
-/// blocking forever.
+/// A lock with no readable owner pid (written by an older build) older than
+/// this is assumed to belong to a crashed process and is reclaimed.
 const LOCK_STALE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// How long to wait for a live holder before giving up.
 const LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const OWNER_FILE: &str = "owner";
 const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 pub struct GithubWikiRemoteStore {
@@ -69,6 +69,27 @@ struct ProcessLockGuard {
 impl Drop for ProcessLockGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn lock_owner_pid(lock_dir: &Path) -> Option<i32> {
+    std::fs::read_to_string(lock_dir.join(OWNER_FILE)).ok()?.trim().parse().ok().filter(|pid| *pid > 0)
+}
+
+/// True only when the recorded owner pid is confirmed gone; an unreadable
+/// owner or an inconclusive probe counts as alive. Pid reuse can make a dead
+/// owner look alive, which only delays reclaim to the timeout error.
+fn lock_owner_is_dead(lock_dir: &Path) -> bool {
+    let Some(pid) = lock_owner_pid(lock_dir) else { return false };
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only probes for existence.
+        unsafe { libc::kill(pid, 0) == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        false
     }
 }
 
@@ -111,29 +132,51 @@ impl GithubWikiRemoteStore {
     }
 
     /// Cross-process mutual exclusion over `clone_dir`: blocks (polling)
-    /// until no other process holds the lock, reclaiming it unconditionally
-    /// if it's older than `LOCK_STALE_AFTER` (its holder presumably
-    /// crashed), and gives up after `LOCK_WAIT_TIMEOUT` of real contention.
+    /// until no other process holds the lock, and gives up after
+    /// `LOCK_WAIT_TIMEOUT` of real contention.
+    ///
+    /// The lock dir records its owner's pid in `OWNER_FILE`. A lock whose
+    /// owner is dead is reclaimed at once; a lock whose owner is alive is
+    /// never stolen, however old (a long sync legitimately holds it). Only a
+    /// lock with no readable owner (older ninox builds) falls back to the
+    /// `LOCK_STALE_AFTER` mtime heuristic.
     async fn acquire_process_lock(&self) -> Result<ProcessLockGuard> {
+        self.acquire_process_lock_within(LOCK_WAIT_TIMEOUT).await
+    }
+
+    async fn acquire_process_lock_within(&self, timeout: Duration) -> Result<ProcessLockGuard> {
         let lock_dir = self.lock_dir();
         if let Some(parent) = lock_dir.parent() {
             tokio::fs::create_dir_all(parent).await.with_context(|| format!("create {parent:?}"))?;
         }
-        let deadline = Instant::now() + LOCK_WAIT_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             match tokio::fs::create_dir(&lock_dir).await {
-                Ok(()) => return Ok(ProcessLockGuard { path: lock_dir }),
+                Ok(()) => {
+                    let _ = tokio::fs::write(lock_dir.join(OWNER_FILE), std::process::id().to_string()).await;
+                    return Ok(ProcessLockGuard { path: lock_dir });
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if let Ok(meta) = tokio::fs::metadata(&lock_dir).await {
-                        if meta.modified().ok().and_then(|m| m.elapsed().ok()).is_some_and(|age| age > LOCK_STALE_AFTER) {
-                            let _ = tokio::fs::remove_dir_all(&lock_dir).await;
-                            continue;
-                        }
+                    let owner = lock_owner_pid(&lock_dir);
+                    let age = tokio::fs::metadata(&lock_dir).await.ok().and_then(|m| m.modified().ok()).and_then(|m| m.elapsed().ok());
+                    let stale = match owner {
+                        Some(_) => lock_owner_is_dead(&lock_dir),
+                        None => age.is_some_and(|age| age > LOCK_STALE_AFTER),
+                    };
+                    if stale {
+                        let _ = tokio::fs::remove_dir_all(&lock_dir).await;
+                        continue;
                     }
                     if Instant::now() >= deadline {
+                        let holder = match owner {
+                            Some(pid) => format!("process {pid}, which is still running"),
+                            None => "another ninox process".to_string(),
+                        };
+                        let old = age.filter(|a| *a > LOCK_STALE_AFTER).map(|a| format!(", lock age {}s", a.as_secs())).unwrap_or_default();
+                        tracing::warn!("github-wiki clone lock {lock_dir:?} held by {holder}{old}");
                         bail!(
-                            "timed out waiting {LOCK_WAIT_TIMEOUT:?} for the github-wiki local-clone lock at {lock_dir:?} \
-                             (held by another ninox process)"
+                            "timed out waiting {timeout:?} for the github-wiki local-clone lock at {lock_dir:?} \
+                             (held by {holder}{old}); if that process is not a ninox sync, remove the lock directory"
                         );
                     }
                     tokio::time::sleep(LOCK_POLL_INTERVAL).await;
@@ -272,6 +315,26 @@ impl GithubWikiRemoteStore {
         }
     }
 
+    /// Fetch, then bring the working tree to `origin/<branch>` (or an empty
+    /// orphan branch when the wiki has no commits yet). Returns the branch.
+    async fn checkout_origin_branch(&self) -> Result<String> {
+        self.fetch().await?;
+        let branch = self.branch().await?;
+        let has_remote_branch =
+            run_git(&self.clone_dir, &["rev-parse", "--verify", "--quiet", &format!("origin/{branch}")]).await.is_ok();
+        if has_remote_branch {
+            run_git(&self.clone_dir, &["checkout", "-B", &branch, &format!("origin/{branch}")])
+                .await
+                .context("checkout tracking branch")?;
+        } else {
+            // Nothing pushed yet: start from an empty orphan branch so the
+            // first commit initializes the wiki.
+            run_git(&self.clone_dir, &["checkout", "--orphan", &branch]).await.context("checkout orphan branch")?;
+            let _ = run_git(&self.clone_dir, &["rm", "-rf", "--quiet", "--ignore-unmatch", "."]).await;
+        }
+        Ok(branch)
+    }
+
     /// Bring the working tree to `origin/<branch>` (or an orphan branch if
     /// the wiki has no commits yet), write `key`, and commit+push. Returns
     /// `Rejected` on a non-fast-forward push instead of erroring, so callers
@@ -296,20 +359,7 @@ impl GithubWikiRemoteStore {
         bytes: &[u8],
         before_push: impl std::future::Future<Output = ()>,
     ) -> Result<PushOutcome> {
-        self.fetch().await?;
-        let branch = self.branch().await?;
-        let has_remote_branch =
-            run_git(&self.clone_dir, &["rev-parse", "--verify", "--quiet", &format!("origin/{branch}")]).await.is_ok();
-        if has_remote_branch {
-            run_git(&self.clone_dir, &["checkout", "-B", &branch, &format!("origin/{branch}")])
-                .await
-                .context("checkout tracking branch")?;
-        } else {
-            // Nothing pushed yet: start from an empty orphan branch so the
-            // first commit initializes the wiki.
-            run_git(&self.clone_dir, &["checkout", "--orphan", &branch]).await.context("checkout orphan branch")?;
-            let _ = run_git(&self.clone_dir, &["rm", "-rf", "--quiet", "--ignore-unmatch", "."]).await;
-        }
+        let branch = self.checkout_origin_branch().await?;
 
         let path = self.clone_dir.join(key);
         if let Some(parent) = path.parent() {
@@ -318,6 +368,15 @@ impl GithubWikiRemoteStore {
         tokio::fs::write(&path, bytes).await.with_context(|| format!("write {path:?}"))?;
         run_git(&self.clone_dir, &["add", "--", key]).await?;
 
+        // `git commit` with nothing staged exits 1 and reports "nothing to
+        // commit" on stdout, so ask the index instead of parsing output.
+        let unchanged = git_output(&self.clone_dir, &["diff", "--cached", "--quiet"]).await?;
+        match unchanged.status.code() {
+            Some(0) => return Ok(PushOutcome::Pushed),
+            Some(1) => {}
+            _ => bail!("git diff --cached failed: {}", combined_output(&unchanged)),
+        }
+
         let commit = git_command(&self.clone_dir)
             .args(self.commit_identity_fallback().await)
             .args(["commit", "--quiet", "-m", &format!("brain: put {key}")])
@@ -325,12 +384,7 @@ impl GithubWikiRemoteStore {
             .await
             .context("spawn git commit")?;
         if !commit.status.success() {
-            let stderr = String::from_utf8_lossy(&commit.stderr);
-            if stderr.contains("nothing to commit") {
-                // Content already matches HEAD: nothing new to push.
-                return Ok(PushOutcome::Pushed);
-            }
-            bail!("git commit failed: {stderr}");
+            bail!("git commit failed ({}): {}", commit.status, combined_output(&commit));
         }
 
         before_push.await;
@@ -378,12 +432,20 @@ async fn git_output(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     git_command(dir).args(args).output().await.with_context(|| format!("spawn git {args:?}"))
 }
 
+/// stderr then stdout, trimmed; never empty, since git writes some failures
+/// (e.g. "nothing to commit") to stdout.
+fn combined_output(out: &std::process::Output) -> String {
+    let text = format!("{}\n{}", String::from_utf8_lossy(&out.stderr).trim(), String::from_utf8_lossy(&out.stdout).trim());
+    let text = text.trim();
+    if text.is_empty() { "(git produced no output)".to_string() } else { text.to_string() }
+}
+
 /// Same as `git_output`, but bails on a non-zero exit — for call sites
 /// where every failure is a real error.
 async fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output> {
     let out = git_output(dir, args).await?;
     if !out.status.success() {
-        bail!("git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+        bail!("git {args:?} failed: {}", combined_output(&out));
     }
     Ok(out)
 }
@@ -457,6 +519,131 @@ impl RemoteStore for GithubWikiRemoteStore {
             // own `sync()` CAS loop retries from a fresh read.
             PushOutcome::Rejected => Ok(PutOutcome::PreconditionFailed),
         }
+    }
+    async fn mirror_is_current(&self, fingerprint: &str) -> Result<bool> {
+        let _guard = self.lock.lock().await;
+        let _process_guard = self.acquire_process_lock().await?;
+        // Decide on the remote's real state, not one cached within the fetch debounce.
+        *self.last_fetch.lock().await = None;
+        let marker = match self.show_remote_file(MARKER_FILE).await? {
+            Some(bytes) => serde_json::from_slice::<MirrorMarker>(&bytes).unwrap_or_default(),
+            None => MirrorMarker::default(),
+        };
+        if marker.disabled {
+            return Ok(true);
+        }
+        if marker.fingerprint != fingerprint {
+            return Ok(false);
+        }
+        let sidebar = self.show_remote_file("_Sidebar.md").await?;
+        Ok(marker.pages.is_empty() || sidebar.is_some_and(|b| has_block(&String::from_utf8_lossy(&b))))
+    }
+
+    async fn publish_mirror(&self, mirror: &Mirror) -> Result<()> {
+        let _guard = self.lock.lock().await;
+        let _process_guard = self.acquire_process_lock().await?;
+        for attempt in 0..MAX_PUSH_ATTEMPTS {
+            match self.write_mirror_commit_push(mirror).await? {
+                PushOutcome::Pushed => return Ok(()),
+                PushOutcome::Rejected => {
+                    tracing::warn!("github wiki mirror push rejected (attempt {}), retrying", attempt + 1);
+                    *self.last_fetch.lock().await = None;
+                }
+            }
+        }
+        bail!("github wiki mirror push kept losing the race after {MAX_PUSH_ATTEMPTS} attempts")
+    }
+}
+
+impl GithubWikiRemoteStore {
+    /// Write every generated page into the working tree at `origin/<branch>`,
+    /// drop pages a previous run generated that no longer exist, splice the
+    /// index block into `_Sidebar.md`/`Home.md` without touching human text,
+    /// then commit and push. A tree that comes out identical commits nothing.
+    async fn write_mirror_commit_push(&self, mirror: &Mirror) -> Result<PushOutcome> {
+        let branch = self.checkout_origin_branch().await?;
+        let read = |name: &str| std::fs::read_to_string(self.clone_dir.join(name)).ok();
+        let old: MirrorMarker = read(MARKER_FILE).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if old.disabled {
+            return Ok(PushOutcome::Pushed);
+        }
+
+        if mirror.pages.is_empty() && old.pages.is_empty() && old.fingerprint.is_empty() {
+            return Ok(PushOutcome::Pushed);
+        }
+
+        for stale in old.pages.iter().filter(|p| !mirror.pages.contains_key(*p)) {
+            if !super::wiki_mirror::is_generated_page_name(stale) {
+                tracing::warn!("github wiki mirror: ignoring unsafe page name {stale:?} in {MARKER_FILE}");
+                continue;
+            }
+            let _ = std::fs::remove_file(self.clone_dir.join(format!("{stale}.md")));
+        }
+        let mut owned = Vec::new();
+        for (name, md) in &mirror.pages {
+            let file = format!("{name}.md");
+            let existing = read(&file);
+            if existing.as_deref() != Some(md.as_str()) {
+                if existing.is_some() && !old.pages.contains(name) {
+                    tracing::warn!("github wiki mirror: {file} exists and isn't ninox-generated; leaving it alone");
+                    continue;
+                }
+                tokio::fs::write(self.clone_dir.join(&file), md).await.with_context(|| format!("write {file}"))?;
+            }
+            owned.push(name.clone());
+        }
+
+        let sidebar_old = read("_Sidebar.md");
+        let home = read("Home.md");
+        if mirror.pages.is_empty() {
+            // Nothing left to browse: drop the generated block, keep human text.
+            if let Some(text) = &sidebar_old {
+                tokio::fs::write(self.clone_dir.join("_Sidebar.md"), strip_block(text)).await.context("write _Sidebar.md")?;
+            }
+            if let Some(text) = home.as_deref().filter(|t| has_block(t)) {
+                let md = splice_block(Some(text), EMPTY_BLOCK, "");
+                tokio::fs::write(self.clone_dir.join("Home.md"), md).await.context("write Home.md")?;
+            }
+        } else {
+            let sidebar = splice_block(sidebar_old.as_deref(), &mirror.index_block, "[Home](Home)\n\n");
+            tokio::fs::write(self.clone_dir.join("_Sidebar.md"), sidebar).await.context("write _Sidebar.md")?;
+            if home.as_deref().is_none_or(has_block) {
+                let fresh = "# Brain\n\nBrowse the shared brain by folder.\n\n";
+                let md = splice_block(home.as_deref(), &mirror.index_block, fresh);
+                tokio::fs::write(self.clone_dir.join("Home.md"), md).await.context("write Home.md")?;
+            }
+        }
+
+        let marker = MirrorMarker { fingerprint: mirror.fingerprint.clone(), pages: owned, disabled: false };
+        tokio::fs::write(self.clone_dir.join(MARKER_FILE), serde_json::to_vec_pretty(&marker)?)
+            .await
+            .context("write mirror marker")?;
+
+        run_git(&self.clone_dir, &["add", "-A"]).await?;
+        let unchanged = git_output(&self.clone_dir, &["diff", "--cached", "--quiet"]).await?;
+        match unchanged.status.code() {
+            Some(0) => return Ok(PushOutcome::Pushed),
+            Some(1) => {}
+            _ => bail!("git diff --cached failed: {}", combined_output(&unchanged)),
+        }
+        let commit = git_command(&self.clone_dir)
+            .args(self.commit_identity_fallback().await)
+            .args(["commit", "--quiet", "-m", "brain: update readable wiki mirror"])
+            .output()
+            .await
+            .context("spawn git commit")?;
+        if !commit.status.success() {
+            bail!("git commit failed ({}): {}", commit.status, combined_output(&commit));
+        }
+        let push = git_output(&self.clone_dir, &["push", "--quiet", "origin", &format!("HEAD:{branch}")]).await?;
+        if push.status.success() {
+            return Ok(PushOutcome::Pushed);
+        }
+        let stderr = String::from_utf8_lossy(&push.stderr);
+        if stderr.contains("[rejected]") || stderr.contains("non-fast-forward") || stderr.contains("fetch first") {
+            return Ok(PushOutcome::Rejected);
+        }
+        bail!("git push failed: {stderr}")
     }
 }
 
@@ -799,7 +986,7 @@ mod tests {
         let scratch = tempdir().unwrap();
         let bare = scratch.path().join("wiki.git");
         init_bare_wiki_fixture(&bare).await;
-        let cfg = || SyncToml { remote: "wiki://x/y".into(), endpoint: None, region: None, cache_ttl_secs: 0 };
+        let cfg = || SyncToml { remote: "wiki://x/y".into(), endpoint: None, region: None, cache_ttl_secs: 0, wiki_pages: true };
         let store = |name: &str| {
             let url = clone_url_for(&bare);
             let dir = scratch.path().join(name);
@@ -808,7 +995,7 @@ mod tests {
 
         let alice = scratch.path().join("alice-brain");
         std::fs::create_dir_all(&alice).unwrap();
-        crate::brain_rules::write_brain_rules(&alice, "MLOps knowledge only").unwrap();
+        crate::brain_rules::write_brain_rules(&alice, "Team knowledge only").unwrap();
         std::fs::create_dir_all(alice.join("repos")).unwrap();
         std::fs::write(alice.join("repos/a.md"), "# A").unwrap();
         BrainSync::new(alice.clone(), cfg(), store("clone-alice").await).sync().await.unwrap();
@@ -817,9 +1004,508 @@ mod tests {
         std::fs::create_dir_all(&bob).unwrap();
         BrainSync::new(bob.clone(), cfg(), store("clone-bob").await).sync().await.unwrap();
 
-        assert_eq!(crate::brain_rules::read_brain_rules(&bob).as_deref(), Some("MLOps knowledge only"));
+        assert_eq!(crate::brain_rules::read_brain_rules(&bob).as_deref(), Some("Team knowledge only"));
         assert!(bob.join("repos/a.md").exists());
         let idx = crate::BrainIndex::open(&bob).unwrap();
         assert_eq!(idx.rebuild(None).unwrap().indexed, 1, "synced _rules.md stays out of the index");
+    }
+
+    /// An interrupted first sync leaves entries on the wiki; the next sync
+    /// re-`put`s them from a clone whose tree already matches, so `git commit`
+    /// has nothing to commit (reported on stdout, not stderr) and must be
+    /// treated as already pushed.
+    #[tokio::test]
+    async fn put_of_content_already_on_the_remote_succeeds() {
+        let bare = tempdir().unwrap();
+        init_bare_wiki_fixture(bare.path()).await;
+        let scratch = tempdir().unwrap();
+
+        let first = GithubWikiRemoteStore::for_clone_url(clone_url_for(bare.path()), scratch.path().join("first")).await.unwrap();
+        first.put("entries/a.md@aaaaaaaa", b"# A".to_vec()).await.unwrap();
+
+        let resumed = GithubWikiRemoteStore::for_clone_url(clone_url_for(bare.path()), scratch.path().join("resumed")).await.unwrap();
+        let etag = resumed.put("entries/a.md@aaaaaaaa", b"# A".to_vec()).await.unwrap();
+        assert_eq!(etag, sha256_hex(b"# A"));
+        resumed.put("entries/b.md@bbbbbbbb", b"# B".to_vec()).await.unwrap();
+
+        let fresh = GithubWikiRemoteStore::for_clone_url(clone_url_for(bare.path()), scratch.path().join("fresh")).await.unwrap();
+        assert!(matches!(fresh.get("entries/b.md@bbbbbbbb", None).await.unwrap(), GetResponse::Found { .. }));
+    }
+
+    #[tokio::test]
+    async fn put_if_match_of_identical_content_already_on_the_remote_succeeds() {
+        let bare = tempdir().unwrap();
+        init_bare_wiki_fixture(bare.path()).await;
+        let scratch = tempdir().unwrap();
+        let first = GithubWikiRemoteStore::for_clone_url(clone_url_for(bare.path()), scratch.path().join("first")).await.unwrap();
+        let etag = first.put("manifest.json", b"{}".to_vec()).await.unwrap();
+
+        let other = GithubWikiRemoteStore::for_clone_url(clone_url_for(bare.path()), scratch.path().join("other")).await.unwrap();
+        let out = other.put_if_match("manifest.json", b"{}".to_vec(), Some(&etag)).await.unwrap();
+        assert!(matches!(out, PutOutcome::Ok { .. }));
+    }
+
+    fn dead_pid() -> i32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id() as i32;
+        child.wait().unwrap();
+        pid
+    }
+
+    fn make_lock(clone_dir: &Path, owner: Option<&str>) -> PathBuf {
+        let lock = clone_dir.with_file_name(format!("{}.lock", clone_dir.file_name().unwrap().to_str().unwrap()));
+        std::fs::create_dir_all(&lock).unwrap();
+        if let Some(owner) = owner {
+            std::fs::write(lock.join("owner"), owner).unwrap();
+        }
+        lock
+    }
+
+    #[tokio::test]
+    async fn lock_left_by_a_dead_process_is_reclaimed_immediately() {
+        let bare = tempdir().unwrap();
+        init_bare_wiki_fixture(bare.path()).await;
+        let scratch = tempdir().unwrap();
+        let clone_dir = scratch.path().join("clone");
+        let lock = make_lock(&clone_dir, Some(&dead_pid().to_string()));
+
+        let started = Instant::now();
+        let store = GithubWikiRemoteStore::for_clone_url(clone_url_for(bare.path()), clone_dir).await.unwrap();
+        store.put("entries/a.md@aaaaaaaa", b"# A".to_vec()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+        assert!(!lock.exists(), "lock must be released after the operation");
+    }
+
+    #[test]
+    fn lock_owner_liveness_is_judged_by_pid() {
+        let scratch = tempdir().unwrap();
+        let live = make_lock(&scratch.path().join("live"), Some(&std::process::id().to_string()));
+        assert!(!lock_owner_is_dead(&live));
+        assert_eq!(lock_owner_pid(&live), Some(std::process::id() as i32));
+
+        let dead = make_lock(&scratch.path().join("dead"), Some(&dead_pid().to_string()));
+        assert!(lock_owner_is_dead(&dead));
+
+        let no_owner = make_lock(&scratch.path().join("legacy"), None);
+        assert!(!lock_owner_is_dead(&no_owner));
+        let garbage = make_lock(&scratch.path().join("garbage"), Some("not-a-pid"));
+        assert!(!lock_owner_is_dead(&garbage));
+    }
+
+    #[tokio::test]
+    async fn live_owner_lock_is_not_stolen_even_when_old() {
+        let scratch = tempdir().unwrap();
+        let clone_dir = scratch.path().join("clone");
+        let store = GithubWikiRemoteStore {
+            clone_url: String::new(),
+            clone_dir: clone_dir.clone(),
+            lock: Mutex::new(()),
+            last_fetch: Mutex::new(None),
+            race_hook: Mutex::new(None),
+        };
+        let lock = make_lock(&clone_dir, Some(&std::process::id().to_string()));
+        let err = store.acquire_process_lock_within(Duration::from_millis(300)).await.err().expect("live owner must block").to_string();
+        assert!(err.contains(&std::process::id().to_string()), "{err}");
+        assert!(err.contains(lock.to_str().unwrap()), "{err}");
+        assert!(lock.exists());
+    }
+}
+
+#[cfg(test)]
+mod mirror_e2e {
+    use super::*;
+    use crate::brain_sync::{wiki_mirror, BrainSync};
+    use std::sync::Arc;
+    use tempfile::{tempdir, TempDir};
+
+    struct Fixture {
+        scratch: TempDir,
+        bare: PathBuf,
+    }
+
+    impl Fixture {
+        async fn new() -> Self {
+            let scratch = tempdir().unwrap();
+            let bare = scratch.path().join("wiki.git");
+            tokio::fs::create_dir_all(&bare).await.unwrap();
+            run_git(&bare, &["init", "--quiet", "--bare", "--initial-branch", "master"]).await.unwrap();
+            Fixture { scratch, bare }
+        }
+
+        fn cfg(wiki_pages: bool) -> SyncToml {
+            SyncToml {
+                remote: "https://github.com/x/y/wiki".into(),
+                endpoint: None,
+                region: None,
+                cache_ttl_secs: 0,
+                wiki_pages,
+            }
+        }
+
+        /// A brain dir wired to the bare repo through its own clone.
+        async fn client(&self, name: &str, wiki_pages: bool) -> (PathBuf, BrainSync) {
+            let brain = self.scratch.path().join(format!("{name}-brain"));
+            std::fs::create_dir_all(&brain).unwrap();
+            let store = GithubWikiRemoteStore::for_clone_url(
+                self.bare.to_string_lossy().into_owned(),
+                self.scratch.path().join(format!("{name}-clone")),
+            )
+            .await
+            .unwrap();
+            (brain.clone(), BrainSync::new(brain, Self::cfg(wiki_pages), Arc::new(store)))
+        }
+
+        async fn show(&self, path: &str) -> Option<String> {
+            let out = git_output(&self.bare, &["show", &format!("HEAD:{path}")]).await.unwrap();
+            out.status.success().then(|| String::from_utf8(out.stdout).unwrap())
+        }
+
+        async fn commits(&self) -> usize {
+            let out = git_output(&self.bare, &["rev-list", "--count", "HEAD"]).await.unwrap();
+            if !out.status.success() {
+                return 0;
+            }
+            String::from_utf8(out.stdout).unwrap().trim().parse().unwrap()
+        }
+
+        /// Land a commit straight on the remote, as a human editing the wiki would.
+        async fn human_commit(&self, files: &[(&str, &str)]) {
+            let dir = self.scratch.path().join("human");
+            let url = self.bare.to_string_lossy().into_owned();
+            if !dir.exists() {
+                run_git(self.scratch.path(), &["clone", "--quiet", &url, "human"]).await.unwrap();
+            }
+            if self.commits().await > 0 {
+                run_git(&dir, &["pull", "--quiet", "origin", "master"]).await.unwrap();
+            }
+            for (name, text) in files {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+            run_git(&dir, &["add", "-A"]).await.unwrap();
+            run_git(&dir, &["-c", "user.name=h", "-c", "user.email=h@x", "commit", "--quiet", "-m", "human edit"]).await.unwrap();
+            run_git(&dir, &["push", "--quiet", "origin", "HEAD:master"]).await.unwrap();
+        }
+    }
+
+    fn write(brain: &Path, rel: &str, text: &str) {
+        let p = brain.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_sync_publishes_pages_indexes_sidebar_home_and_marker() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "decisions/pick-x.md", "---\nname: pick-x\n---\n# Pick X\nbody\n");
+        write(&brain, "repos/ninox.md", "# Ninox\n");
+        crate::brain_rules::write_brain_rules(&brain, "Team only").unwrap();
+        sync.sync().await.unwrap();
+
+        assert!(fx.show("Decisions--pick-x.md").await.unwrap().contains("body"));
+        assert!(fx.show("Index-Decisions.md").await.unwrap().contains("[Pick X](Decisions--pick-x)"));
+        assert!(fx.show("Root--_rules.md").await.unwrap().contains("Team only"));
+        let sidebar = fx.show("_Sidebar.md").await.unwrap();
+        assert!(sidebar.starts_with("[Home](Home)") && sidebar.contains("- [Repos](Index-Repos) (1)"), "{sidebar}");
+        assert!(fx.show("Home.md").await.unwrap().contains("Index-Decisions"));
+        let marker: wiki_mirror::MirrorMarker = serde_json::from_str(&fx.show(wiki_mirror::MARKER_FILE).await.unwrap()).unwrap();
+        assert!(marker.pages.contains(&"Index-Repos".to_string()));
+    }
+
+    #[tokio::test]
+    async fn unchanged_resync_makes_no_commit_and_a_title_change_makes_one() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# Alpha\n");
+        sync.sync().await.unwrap();
+        let after_first = fx.commits().await;
+        sync.sync().await.unwrap();
+        sync.sync().await.unwrap();
+        assert_eq!(fx.commits().await, after_first, "idle syncs must not commit");
+
+        write(&brain, "repos/a.md", "# Renamed\n");
+        sync.sync().await.unwrap();
+        assert!(fx.commits().await > after_first);
+        assert!(fx.show("Index-Repos.md").await.unwrap().contains("[Renamed](Repos--a)"));
+    }
+
+    #[tokio::test]
+    async fn another_client_with_the_same_state_does_not_recommit() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (brain, a) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        a.sync().await.unwrap();
+        let n = fx.commits().await;
+        let (_b_brain, b) = fx.client("b", true).await;
+        b.sync().await.unwrap();
+        assert_eq!(fx.commits().await, n);
+    }
+
+    #[tokio::test]
+    async fn human_sidebar_and_home_text_survive_and_the_block_is_replaced_in_place() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        fx.human_commit(&[("_Sidebar.md", "* [Intro](Home#intro)\n* see _rules.md\n"), ("Home.md", "# Our brain\n\nhand-written\n")]).await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        sync.sync().await.unwrap();
+
+        let sidebar = fx.show("_Sidebar.md").await.unwrap();
+        assert!(sidebar.starts_with("* [Intro](Home#intro)\n* see _rules.md"), "{sidebar}");
+        assert_eq!(sidebar.matches(wiki_mirror::BLOCK_START).count(), 1);
+        assert_eq!(fx.show("Home.md").await.unwrap(), "# Our brain\n\nhand-written\n", "existing Home is never touched");
+
+        write(&brain, "decisions/d.md", "# D\n");
+        sync.sync().await.unwrap();
+        let sidebar = fx.show("_Sidebar.md").await.unwrap();
+        assert_eq!(sidebar.matches(wiki_mirror::BLOCK_START).count(), 1);
+        assert!(sidebar.contains("Index-Decisions") && sidebar.starts_with("* [Intro]"));
+    }
+
+    #[tokio::test]
+    async fn deleted_entries_drop_their_page_and_a_removed_block_is_restored() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        write(&brain, "repos/b.md", "# B\n");
+        sync.sync().await.unwrap();
+        std::fs::remove_file(brain.join("repos/b.md")).unwrap();
+        sync.sync().await.unwrap();
+        assert!(fx.show("Repos--b.md").await.is_none());
+        assert!(fx.show("Repos--a.md").await.is_some());
+
+        fx.human_commit(&[("_Sidebar.md", "wiped by a human\n")]).await;
+        sync.sync().await.unwrap();
+        let sidebar = fx.show("_Sidebar.md").await.unwrap();
+        assert!(sidebar.contains("wiped by a human") && sidebar.contains(wiki_mirror::BLOCK_START));
+    }
+
+    #[tokio::test]
+    async fn pull_side_never_brings_generated_files_into_a_local_brain() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (alice, a) = fx.client("a", true).await;
+        write(&alice, "repos/a.md", "# A\n");
+        crate::brain_rules::write_brain_rules(&alice, "rules").unwrap();
+        a.sync().await.unwrap();
+
+        let (bob, b) = fx.client("b", true).await;
+        b.sync().await.unwrap();
+        b.pull_if_stale().await.unwrap();
+        let mut files: Vec<String> = walk(&bob);
+        files.retain(|f| !f.starts_with('.'));
+        files.sort();
+        assert_eq!(files, vec!["_rules.md".to_string(), "repos/a.md".to_string()], "only real entries");
+        let idx = crate::BrainIndex::open(&bob).unwrap();
+        assert_eq!(idx.rebuild(None).unwrap().indexed, 1);
+    }
+
+    #[tokio::test]
+    async fn skipped_human_pages_are_never_adopted_by_a_later_republish() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        fx.human_commit(&[("Index-Repos.md", "my own page\n")]).await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        sync.sync().await.unwrap();
+        write(&brain, "repos/b.md", "# B\n");
+        sync.sync().await.unwrap();
+        assert_eq!(fx.show("Index-Repos.md").await.unwrap(), "my own page\n");
+        let marker: wiki_mirror::MirrorMarker = serde_json::from_str(&fx.show(wiki_mirror::MARKER_FILE).await.unwrap()).unwrap();
+        assert!(!marker.pages.contains(&"Index-Repos".to_string()));
+
+        std::fs::remove_file(brain.join("repos/a.md")).unwrap();
+        std::fs::remove_file(brain.join("repos/b.md")).unwrap();
+        sync.sync().await.unwrap();
+        assert_eq!(fx.show("Index-Repos.md").await.unwrap(), "my own page\n", "not deleted when the name drops out");
+    }
+
+    #[tokio::test]
+    async fn clearing_the_brain_clears_the_mirror_but_keeps_human_text() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        fx.human_commit(&[("_Sidebar.md", "* human link\n")]).await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        sync.sync().await.unwrap();
+        assert!(fx.show("Repos--a.md").await.is_some());
+
+        std::fs::remove_file(brain.join("repos/a.md")).unwrap();
+        sync.sync().await.unwrap();
+        assert!(fx.show("Repos--a.md").await.is_none() && fx.show("Index-Repos.md").await.is_none());
+        let sidebar = fx.show("_Sidebar.md").await.unwrap();
+        assert_eq!(sidebar.trim(), "* human link", "{sidebar}");
+        let n = fx.commits().await;
+        sync.sync().await.unwrap();
+        assert_eq!(fx.commits().await, n, "no churn once cleared");
+
+        write(&brain, "repos/b.md", "# B\n");
+        sync.sync().await.unwrap();
+        assert!(fx.show("Home.md").await.unwrap().contains("Index-Repos"), "ninox-created Home gets its index back");
+        assert!(fx.show("_Sidebar.md").await.unwrap().contains("Index-Repos"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_never_mirrored_wiki_gets_no_generated_files() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (_brain, sync) = fx.client("a", true).await;
+        sync.sync().await.unwrap();
+        assert!(fx.show("_Sidebar.md").await.is_none() && fx.show("Home.md").await.is_none());
+    }
+
+    /// A copy of the real layout: a wiki that already holds synced entries
+    /// (`entries/*.md@hash` + `manifest.json`) and a hand-written `_Sidebar.md`
+    /// and `Home.md`, including CRLF, non-ASCII text and no trailing newline.
+    #[tokio::test]
+    async fn existing_real_layout_keeps_human_text_byte_for_byte_and_resyncs_without_commits() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (seed_brain, seed) = fx.client("seed", false).await;
+        write(&seed_brain, "decisions/pick-x-2026-01-01.md", "---\nname: pick-x\n---\n# Pick X\nsee [[ninox]]\n");
+        write(&seed_brain, "repos/ninox.md", "# Ninox\n");
+        write(&seed_brain, "hazards/disk full.md", "no frontmatter\n");
+        crate::brain_rules::write_brain_rules(&seed_brain, "Team only").unwrap();
+        seed.sync().await.unwrap();
+        let seeded = fx.commits().await;
+        assert!(fx.show("manifest.json").await.is_some());
+        assert!(fx.show("_Sidebar.md").await.is_none(), "seeding with the mirror off wrote nothing readable");
+
+        let sidebar = "* [Overview](Home#overview)\r\n* [On-call runbook](Runbook) \u{2014} caf\u{e9}\r\n* mentions _rules.md";
+        let home = "# Team brain\n\nHand-written intro \u{1F989}\n\n## Overview\nkeep me\n\n";
+        fx.human_commit(&[("_Sidebar.md", sidebar), ("Home.md", home)]).await;
+        let before_mirror = fx.commits().await;
+        assert!(before_mirror > seeded);
+
+        let (brain, sync) = fx.client("mirror", true).await;
+        sync.sync().await.unwrap();
+
+        let after = fx.show("_Sidebar.md").await.unwrap();
+        assert!(after.starts_with(sidebar), "human sidebar bytes changed:\n{after:?}");
+        assert_eq!(after[sidebar.len()..].matches(wiki_mirror::BLOCK_START).count(), 1);
+        assert_eq!(fx.show("Home.md").await.unwrap(), home, "existing Home.md is byte-identical");
+        for page in ["Decisions--pick-x-2026-01-01", "Repos--ninox", "Hazards--disk-full", "Root--_rules", "Index-Decisions", "Index-Hazards", "Index-Repos", "Index-Root"] {
+            assert!(fx.show(&format!("{page}.md")).await.is_some(), "missing {page}");
+        }
+        assert!(after.contains("- [Decisions](Index-Decisions) (1)"), "{after}");
+        assert!(fx.show("Index-Hazards.md").await.unwrap().contains("[disk full](Hazards--disk-full)"));
+        assert!(fx.show("Decisions--pick-x-2026-01-01.md").await.unwrap().contains("see [ninox](Repos--ninox)"));
+        let objects = git_output(&fx.bare, &["ls-tree", "-r", "--name-only", "HEAD"]).await.unwrap();
+        let tree = String::from_utf8(objects.stdout).unwrap();
+        assert!(tree.lines().any(|l| l.starts_with("entries/repos/ninox.md@")), "entry objects untouched:\n{tree}");
+        assert_eq!(std::fs::read_dir(&brain).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("Index-")).count(), 0);
+
+        let published = fx.commits().await;
+        sync.sync().await.unwrap();
+        sync.sync().await.unwrap();
+        let (_other, other_sync) = fx.client("other", true).await;
+        other_sync.sync().await.unwrap();
+        assert_eq!(fx.commits().await, published, "idle syncs, from any client, make no commit");
+        assert!(fx.show("_Sidebar.md").await.unwrap().starts_with(sidebar));
+    }
+
+    fn walk(dir: &Path) -> Vec<String> {
+        fn go(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    go(root, &p, out)
+                } else {
+                    out.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+                }
+            }
+        }
+        let mut out = Vec::new();
+        go(dir, dir, &mut out);
+        out
+    }
+
+    #[tokio::test]
+    async fn opt_out_and_the_wiki_side_disabled_marker_both_stop_publishing() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (brain, off) = fx.client("a", false).await;
+        write(&brain, "repos/a.md", "# A\n");
+        off.sync().await.unwrap();
+        assert!(fx.show("_Sidebar.md").await.is_none() && fx.show("Index-Repos.md").await.is_none());
+
+        fx.human_commit(&[(wiki_mirror::MARKER_FILE, "{\"disabled\": true}")]).await;
+        let (brain2, on) = fx.client("b", true).await;
+        write(&brain2, "repos/b.md", "# B\n");
+        on.sync().await.unwrap();
+        assert!(fx.show("_Sidebar.md").await.is_none(), "disabled marker wins over the local default");
+    }
+
+    #[tokio::test]
+    async fn a_human_page_with_a_generated_name_is_not_overwritten() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        fx.human_commit(&[("Index-Repos.md", "my own page\n")]).await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        sync.sync().await.unwrap();
+        assert_eq!(fx.show("Index-Repos.md").await.unwrap(), "my own page\n");
+        assert!(fx.show("Repos--a.md").await.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_marker_with_path_like_names_deletes_nothing_outside_the_clone() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let victim = fx.scratch.path().join("victim.md");
+        std::fs::write(&victim, "keep me\n").unwrap();
+        let abs = fx.scratch.path().join("abs-victim");
+        std::fs::write(abs.with_extension("md"), "keep me too\n").unwrap();
+        let marker = serde_json::json!({
+            "fingerprint": "old",
+            "pages": ["../victim", abs.to_string_lossy(), "Index-Gone"],
+        });
+        fx.human_commit(&[(wiki_mirror::MARKER_FILE, &marker.to_string()), ("Index-Gone.md", "stale\n")]).await;
+        let (brain, sync) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        sync.sync().await.unwrap();
+        assert!(victim.exists(), "'..' marker name unlinked a file outside the clone");
+        assert!(abs.with_extension("md").exists(), "absolute marker name unlinked a file outside the clone");
+        assert!(fx.show("Index-Gone.md").await.is_none(), "well-formed stale pages are still removed");
+    }
+
+    #[tokio::test]
+    async fn a_mirror_failure_never_fails_the_sync() {
+        let _iso = crate::test_isolation::isolate();
+        let fx = Fixture::new().await;
+        let (brain, _unused) = fx.client("a", true).await;
+        write(&brain, "repos/a.md", "# A\n");
+        let store = GithubWikiRemoteStore::for_clone_url(
+            fx.bare.to_string_lossy().into_owned(),
+            fx.scratch.path().join("a-clone"),
+        )
+        .await
+        .unwrap();
+        struct FailMirror(GithubWikiRemoteStore);
+        #[async_trait]
+        impl RemoteStore for FailMirror {
+            async fn get(&self, k: &str, i: Option<&str>) -> Result<GetResponse> {
+                self.0.get(k, i).await
+            }
+            async fn put(&self, k: &str, b: Vec<u8>) -> Result<String> {
+                self.0.put(k, b).await
+            }
+            async fn put_if_match(&self, k: &str, b: Vec<u8>, e: Option<&str>) -> Result<PutOutcome> {
+                self.0.put_if_match(k, b, e).await
+            }
+            async fn mirror_is_current(&self, _: &str) -> Result<bool> {
+                Ok(false)
+            }
+            async fn publish_mirror(&self, _: &Mirror) -> Result<()> {
+                bail!("boom")
+            }
+        }
+        let failing = BrainSync::new(brain.clone(), Fixture::cfg(true), Arc::new(FailMirror(store)));
+        let report = failing.sync().await.expect("sync must succeed even when the mirror fails");
+        assert_eq!(report.pushed, 1);
     }
 }

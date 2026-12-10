@@ -1,8 +1,7 @@
 //! Anti-spoofing authorization for orchestrator-facing CLI commands (e.g.
 //! `ninox plan register`), and the shared sender-attestation primitives
 //! `messaging::deliver_message` uses to attach a daemon-verified identity to
-//! every inter-session message (see
-//! `docs/superpowers/specs/2026-10-21-sender-identity-attestation-design.md`).
+//! every inter-session message.
 //!
 //! `NINOX_ORCHESTRATOR_ID` alone is just an env var — trivially forgeable by
 //! anything running in the same shell. `authorize_orchestrator` additionally

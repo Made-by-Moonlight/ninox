@@ -60,7 +60,7 @@ mod tests {
 
     fn pr(state: PrState) -> SessionPr {
         SessionPr {
-            repo: "o/bellhop".into(), number: 1466, url: "u".into(), title: "Spoke sizing".into(), state,
+            repo: "o/widgets".into(), number: 1466, url: "u".into(), title: "Spoke sizing".into(), state,
             draft: false, ci: CiVerdict::Pending, passing: 28, failing: 0, pending: 25,
             changes_requested: false, approved: false, tracked: true,
         }
@@ -69,7 +69,7 @@ mod tests {
     #[test]
     fn open_entry_shows_label_title_state_and_checks() {
         let (title, detail) = entry_text(&pr(PrState::Open));
-        assert_eq!(title, "bellhop#1466 Spoke sizing");
+        assert_eq!(title, "widgets#1466 Spoke sizing");
         assert_eq!(detail, "open · 28/53 checks passing");
     }
 
@@ -77,7 +77,7 @@ mod tests {
     fn merged_entry_drops_the_checks_and_untitled_falls_back_to_the_label() {
         let mut p = pr(PrState::Merged);
         p.title.clear();
-        assert_eq!(entry_text(&p), ("bellhop#1466".to_string(), "merged".to_string()));
+        assert_eq!(entry_text(&p), ("widgets#1466".to_string(), "merged".to_string()));
     }
 
     #[test]

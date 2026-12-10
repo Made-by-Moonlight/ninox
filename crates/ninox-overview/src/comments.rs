@@ -1,5 +1,5 @@
 //! Hides Linear-integration comments from the GUI/TUI Marginalia list
-//! (MLOPS-5339 slice 5 item 1b) — they're sync noise (a linkback to the
+//! (PROJ-5339 slice 5 item 1b) — they're sync noise (a linkback to the
 //! ticket), not review feedback from a human. Lives here, not in either
 //! shell, so both filter identically.
 

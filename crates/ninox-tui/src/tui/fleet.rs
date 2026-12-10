@@ -1,4 +1,4 @@
-//! The Fleet tab's model (MLOPS-5350 slice 2): one island per root
+//! The Fleet tab's model (PROJ-5350 slice 2): one island per root
 //! orchestrator tree, packed into columns, with an opened-island rataflow
 //! card tree and detail pane — replaces the old whole-fleet force-directed
 //! canvas (#230) and its bundled per-session tool-call drilldown, both
@@ -7,7 +7,7 @@
 //! membership/bucketing/sort/fold-ability come entirely from
 //! `ninox_overview::islands`/`nav` (never re-derived here), matching
 //! `ninox-gui`'s shipped `fleet_islands`/`fleet_focus`/`fleet_detail`
-//! (MLOPS-5339 #253/#254/#255/#257) — key handling lives in `state.rs`'s
+//! (PROJ-5339 #253/#254/#255/#257) — key handling lives in `state.rs`'s
 //! `fleet_key`, drawing in `view.rs`'s `draw_fleet`.
 
 use std::cell::{Cell, RefCell};
@@ -337,100 +337,6 @@ pub fn member_status_color(status: MemberStatus, p: &Palette) -> Color {
     }
 }
 
-/// One line of the Fleet tab's own tree (`TUIAtScale.dc.html`'s "SESSIONS"
-/// panel) — a pinned Needs-you block, then sessions grouped by machine
-/// (local first, unlabeled unless a remote is also present), each
-/// orchestrator group folding its done/terminated workers into one summary
-/// row when `!fold_expanded` (shared with the islands grid's own fold
-/// toggle — one mental model, not two).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TreeRow {
-    NeedsYouHeading,
-    /// Pinned copy of `rows[idx]` under the needs-you heading.
-    Needs(usize),
-    /// `None` is "this machine" — only shown at all once a remote session
-    /// is present, so the common single-machine fleet has no heading.
-    MachineHeading(Option<String>),
-    Orchestrator(usize),
-    Worker(usize),
-    Standalone(usize),
-    Folded { done: usize, stopped: usize },
-}
-
-/// Builds the Fleet tab's tree rows directly from `rows`, in their existing
-/// order — a single linear pass, same shape as `TuiState::sidebar_items`,
-/// just grouped by machine first and folding finished workers.
-/// `fold_expanded` answers per orchestrator group (its island's root id;
-/// `None` for rows outside any group).
-pub fn tree_rows(rows: &[Row], needs: &[usize], fold_expanded: &dyn Fn(Option<&str>) -> bool) -> Vec<TreeRow> {
-    let mut out = Vec::new();
-    if !needs.is_empty() {
-        out.push(TreeRow::NeedsYouHeading);
-        out.extend(needs.iter().map(|&i| TreeRow::Needs(i)));
-    }
-    let any_remote = rows.iter().any(|r| r.machine_health.is_some());
-    let mut current_machine: Option<Option<String>> = None;
-    let mut current_group: Option<String> = None;
-    let (mut done, mut stopped) = (0usize, 0usize);
-
-    for (i, r) in rows.iter().enumerate() {
-        let machine_key = r.session.machine_id.clone();
-        if current_machine.as_ref() != Some(&machine_key) {
-            if done + stopped > 0 && !fold_expanded(current_group.as_deref()) {
-                out.push(TreeRow::Folded { done, stopped });
-            }
-            (done, stopped) = (0, 0);
-            current_group = None;
-            if any_remote {
-                out.push(TreeRow::MachineHeading(machine_key.clone()));
-            }
-            current_machine = Some(machine_key);
-        }
-        match &r.group {
-            Some(g) => {
-                if current_group.as_deref() != Some(g.as_str()) {
-                    if done + stopped > 0 && !fold_expanded(current_group.as_deref()) {
-                        out.push(TreeRow::Folded { done, stopped });
-                    }
-                    (done, stopped) = (0, 0);
-                    current_group = Some(g.clone());
-                }
-                if r.is_orchestrator {
-                    out.push(TreeRow::Orchestrator(i));
-                } else {
-                    match r.session.status {
-                        SessionStatus::Done => {
-                            done += 1;
-                            if fold_expanded(Some(g.as_str())) {
-                                out.push(TreeRow::Worker(i));
-                            }
-                        }
-                        SessionStatus::Terminated => {
-                            stopped += 1;
-                            if fold_expanded(Some(g.as_str())) {
-                                out.push(TreeRow::Worker(i));
-                            }
-                        }
-                        _ => out.push(TreeRow::Worker(i)),
-                    }
-                }
-            }
-            None => {
-                if done + stopped > 0 && !fold_expanded(current_group.as_deref()) {
-                    out.push(TreeRow::Folded { done, stopped });
-                }
-                (done, stopped) = (0, 0);
-                current_group = None;
-                out.push(TreeRow::Standalone(i));
-            }
-        }
-    }
-    if done + stopped > 0 && !fold_expanded(current_group.as_deref()) {
-        out.push(TreeRow::Folded { done, stopped });
-    }
-    out
-}
-
 /// Which pane the Fleet tab's bare arrow keys/Enter act on — `Tab`/
 /// `Shift-Tab` cycle through them (`Detail` only while the detail panel is
 /// actually showing, per `fleet_key`'s doc comment). `Tree` is the default
@@ -551,7 +457,8 @@ pub struct FleetState {
     /// member.
     pub compact: bool,
     /// The finished-workers fold every island starts from (`ctrl+f` flips
-    /// it, clearing per-island flips): folded (default) vs. expanded.
+    /// it, clearing per-island flips): expanded (default, as in the agent
+    /// sidebar) vs. folded.
     pub fold_expanded: bool,
     /// Islands whose fold is the opposite of `fold_expanded` (`f` on one),
     /// like the GUI's `fleet_expanded_folds`.
@@ -608,7 +515,7 @@ impl Default for FleetState {
             nav: FleetNav::default(),
             sort: IslandSort::NeedsYouFirst,
             compact: true,
-            fold_expanded: false,
+            fold_expanded: true,
             fold_flipped: HashSet::new(),
             islands: Vec::new(),
             all_islands: Vec::new(),
@@ -764,7 +671,7 @@ mod tests {
     fn member_tag_names_the_lead_pr_and_the_rest() {
         use ninox_core::session_prs::{PrState, SessionPr};
         let pr = |n, state| SessionPr {
-            repo: "o/bellhop".into(), number: n, url: String::new(), title: String::new(), state,
+            repo: "o/widgets".into(), number: n, url: String::new(), title: String::new(), state,
             draft: false, ci: ninox_core::pr_events::CiVerdict::None, passing: 0, failing: 0, pending: 0,
             changes_requested: false, approved: false, tracked: false,
         };
@@ -772,7 +679,7 @@ mod tests {
         let p = Palette::terminal();
         assert_eq!(member_tag(MemberStatus::WaitingOnPr, &r, &p).unwrap().0, " PR #42");
         r.prs = vec![pr(1466, PrState::Open), pr(1473, PrState::Open), pr(900, PrState::Merged)];
-        assert_eq!(member_tag(MemberStatus::WaitingOnPr, &r, &p).unwrap().0, " PR bellhop#1466 +2");
+        assert_eq!(member_tag(MemberStatus::WaitingOnPr, &r, &p).unwrap().0, " PR widgets#1466 +2");
     }
 
     use ninox_core::types::SessionStatus;
@@ -1044,66 +951,4 @@ mod tests {
         assert!(detail.pr.is_none(), "no row recorded in the prs table — get_pr legitimately returns None");
     }
 
-    #[test]
-    fn tree_rows_pins_needs_you_above_the_rest() {
-        let rows = vec![row("acme", None, true, SessionStatus::Working), row("w1", Some("acme"), false, SessionStatus::Working)];
-        let out = tree_rows(&rows, &[1], &|_| false);
-        assert_eq!(out[0], TreeRow::NeedsYouHeading);
-        assert_eq!(out[1], TreeRow::Needs(1));
-    }
-
-    #[test]
-    fn tree_rows_has_no_needs_you_heading_when_nothing_needs_you() {
-        let rows = vec![row("acme", None, true, SessionStatus::Working)];
-        let out = tree_rows(&rows, &[], &|_| false);
-        assert!(!out.contains(&TreeRow::NeedsYouHeading));
-    }
-
-    #[test]
-    fn tree_rows_has_no_machine_heading_when_everything_is_local() {
-        let rows = vec![row("acme", None, true, SessionStatus::Working), row("w1", Some("acme"), false, SessionStatus::Working)];
-        let out = tree_rows(&rows, &[], &|_| false);
-        assert!(!out.iter().any(|r| matches!(r, TreeRow::MachineHeading(_))));
-    }
-
-    #[test]
-    fn tree_rows_shows_this_machine_once_a_remote_session_exists() {
-        let mut remote = row("remote-acme", None, true, SessionStatus::Working);
-        remote.machine_health = Some(MachineHealth::Connected);
-        remote.session.machine_id = Some("m1".into());
-        let rows = vec![row("acme", None, true, SessionStatus::Working), remote];
-        let out = tree_rows(&rows, &[], &|_| false);
-        assert_eq!(out[0], TreeRow::MachineHeading(None), "local machine heads the tree first");
-        assert!(out.contains(&TreeRow::MachineHeading(Some("m1".into()))));
-    }
-
-    #[test]
-    fn tree_rows_folds_done_and_terminated_workers_into_one_summary() {
-        let rows = vec![
-            row("acme", None, true, SessionStatus::Working),
-            row("w1", Some("acme"), false, SessionStatus::Working),
-            row("w2", Some("acme"), false, SessionStatus::Done),
-            row("w3", Some("acme"), false, SessionStatus::Terminated),
-        ];
-        let out = tree_rows(&rows, &[], &|_| false);
-        assert_eq!(out, vec![TreeRow::Orchestrator(0), TreeRow::Worker(1), TreeRow::Folded { done: 1, stopped: 1 }]);
-    }
-
-    #[test]
-    fn tree_rows_shows_every_row_when_fold_expanded() {
-        let rows = vec![row("acme", None, true, SessionStatus::Working), row("w2", Some("acme"), false, SessionStatus::Done)];
-        let out = tree_rows(&rows, &[], &|_| true);
-        assert_eq!(out, vec![TreeRow::Orchestrator(0), TreeRow::Worker(1)]);
-    }
-
-    #[test]
-    fn tree_rows_standalone_sessions_flush_any_pending_fold_first() {
-        let rows = vec![
-            row("acme", None, true, SessionStatus::Working),
-            row("w2", Some("acme"), false, SessionStatus::Done),
-            row("solo", None, false, SessionStatus::Working),
-        ];
-        let out = tree_rows(&rows, &[], &|_| false);
-        assert_eq!(out, vec![TreeRow::Orchestrator(0), TreeRow::Folded { done: 1, stopped: 0 }, TreeRow::Standalone(2)]);
-    }
 }
