@@ -75,9 +75,9 @@ impl CodeArtifactCoords {
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Self {
         let get = |k: &str| get(k).filter(|v| !v.is_empty());
         Self {
-            domain: get("NINOX_CODEARTIFACT_DOMAIN").unwrap_or_else(|| "synthesia-build".into()),
+            domain: get("NINOX_CODEARTIFACT_DOMAIN").unwrap_or_else(|| "example-build".into()),
             domain_owner: get("NINOX_CODEARTIFACT_DOMAIN_OWNER"),
-            repository: get("NINOX_CODEARTIFACT_REPOSITORY").unwrap_or_else(|| "synthesia-cargo".into()),
+            repository: get("NINOX_CODEARTIFACT_REPOSITORY").unwrap_or_else(|| "example-cargo".into()),
             region: get("NINOX_CODEARTIFACT_REGION").unwrap_or_else(|| "eu-west-1".into()),
         }
     }
@@ -823,8 +823,8 @@ mod tests {
     #[test]
     fn coords_default_and_override_from_env() {
         let c = coords();
-        assert_eq!(c.domain, "synthesia-build");
-        assert_eq!(c.repository, "synthesia-cargo");
+        assert_eq!(c.domain, "example-build");
+        assert_eq!(c.repository, "example-cargo");
         assert_eq!(c.region, "eu-west-1");
         assert_eq!(c.domain_owner, None);
 
@@ -836,7 +836,7 @@ mod tests {
         });
         assert_eq!(c.domain, "d");
         assert_eq!(c.domain_owner.as_deref(), Some("123"));
-        assert_eq!(c.repository, "synthesia-cargo");
+        assert_eq!(c.repository, "example-cargo");
     }
 
     #[test]
@@ -851,7 +851,7 @@ mod tests {
     fn aws_args_target_the_generic_package() {
         let args = coords().get_asset_args("123", "ninox-macos", "0.29.0", "Ninox.app.zip", Path::new("/tmp/out"));
         let joined = args.join(" ");
-        assert!(joined.starts_with("codeartifact get-package-version-asset --domain synthesia-build --domain-owner 123"));
+        assert!(joined.starts_with("codeartifact get-package-version-asset --domain example-build --domain-owner 123"));
         assert!(joined.contains("--format generic --namespace ninox --package ninox-macos"));
         assert!(joined.contains("--package-version 0.29.0 --asset Ninox.app.zip"));
         assert_eq!(args.last().unwrap(), "/tmp/out");

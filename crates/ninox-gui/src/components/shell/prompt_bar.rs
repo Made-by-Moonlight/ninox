@@ -124,7 +124,7 @@ fn keycap<'a>(key: &'a str, key_font: iced::Font, label: &'a str) -> Element<'a,
 }
 
 /// `scope`: the opened island's name, when the Fleet tab has one open
-/// (MLOPS-5339 slice 3) — narrows the placeholder to "about `<orchestrator>`
+/// (PROJ-5339 slice 3) — narrows the placeholder to "about `<orchestrator>`
 /// — …", matching `FleetFocused.dc.html`. `None` everywhere else. Neither
 /// variant repeats "ask ninox"/"Ask ninox" — the `❯ Ask ninox` prefix
 /// already says that (round-1 feedback: the two were echoing each other).

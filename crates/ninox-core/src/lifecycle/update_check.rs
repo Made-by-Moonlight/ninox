@@ -8,8 +8,8 @@
 //! `github.com/Made-by-Moonlight/ninox` tags commits but its `release.yml`
 //! workflow is disabled and publishes no binaries/bundles anywhere — there
 //! is nothing there to check against or download. The private mirror
-//! (`Synthesia-Technologies/ninox`) publishes every version bump to a
-//! private Cargo registry (`synthesia-cargo`, on AWS CodeArtifact) via
+//! (`Example-Org/ninox`) publishes every version bump to a
+//! private Cargo registry (`example-cargo`, on AWS CodeArtifact) via
 //! `publish-codeartifact.yml`, and `cargo install ninox` against that
 //! registry is already the primary install path (the registry is the
 //! default via `~/.cargo/config.toml` source replacement — see
@@ -165,7 +165,7 @@ pub trait UpdateSource: Send + Sync {
 /// prereleases count. `Ok(None)` when the package has no published versions.
 pub struct GenericPackageUpdateSource {
     pub channel: crate::config::UpdateChannel,
-    /// A missing `aws` CLI is an error rather than "not a Synthesia
+    /// A missing `aws` CLI is an error rather than "not an internal
     /// install": set once the user opted in (non-stable channel or a saved
     /// AWS profile).
     pub surface_missing_aws: bool,
@@ -188,7 +188,7 @@ impl UpdateSource for GenericPackageUpdateSource {
         let lookup = tokio::task::spawn_blocking(move || {
             let coords = bu::CodeArtifactCoords::from_env();
             // No `aws` CLI means this machine isn't set up for CodeArtifact
-            // (any non-Synthesia install): nothing to check, not a failure.
+            // (any non-internal install): nothing to check, not a failure.
             let missing_aws = |e: &anyhow::Error| !surface && e.to_string().contains(bu::AWS_MISSING_MARKER);
             let owner = match bu::resolve_owner(&coords) {
                 Ok(owner) => owner,
@@ -345,15 +345,15 @@ mod tests {
     fn resolve_registry_source_reads_replace_with_chain() {
         let dir = tempfile::tempdir().unwrap();
         write_cargo_config(dir.path(), r#"
-[registries.synthesia-cargo]
-index = "sparse+https://example.com/cargo/synthesia-cargo/"
+[registries.example-cargo]
+index = "sparse+https://example.com/cargo/example-cargo/"
 credential-provider = "cargo:token-from-stdout aws codeartifact get-authorization-token --domain d --domain-owner o --region r --query authorizationToken --output text"
 
 [source.crates-io]
-replace-with = "synthesia-cargo"
+replace-with = "example-cargo"
 "#);
         let source = resolve_registry_source(dir.path()).expect("must resolve");
-        assert_eq!(source.index_url, "https://example.com/cargo/synthesia-cargo/");
+        assert_eq!(source.index_url, "https://example.com/cargo/example-cargo/");
         assert_eq!(
             source.credential_provider.as_deref(),
             Some("cargo:token-from-stdout aws codeartifact get-authorization-token --domain d --domain-owner o --region r --query authorizationToken --output text"),
@@ -364,8 +364,8 @@ replace-with = "synthesia-cargo"
     fn resolve_registry_source_none_without_replace_with() {
         let dir = tempfile::tempdir().unwrap();
         write_cargo_config(dir.path(), r#"
-[registries.synthesia-cargo]
-index = "sparse+https://example.com/cargo/synthesia-cargo/"
+[registries.example-cargo]
+index = "sparse+https://example.com/cargo/example-cargo/"
 "#);
         assert!(resolve_registry_source(dir.path()).is_none());
     }
@@ -380,10 +380,10 @@ index = "sparse+https://example.com/cargo/synthesia-cargo/"
     fn resolve_registry_source_none_when_registry_has_no_index() {
         let dir = tempfile::tempdir().unwrap();
         write_cargo_config(dir.path(), r#"
-[registries.synthesia-cargo]
+[registries.example-cargo]
 
 [source.crates-io]
-replace-with = "synthesia-cargo"
+replace-with = "example-cargo"
 "#);
         assert!(resolve_registry_source(dir.path()).is_none());
     }

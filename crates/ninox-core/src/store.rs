@@ -10,11 +10,18 @@ mod harness_auth;
 pub use harness_auth::HarnessAuthRow;
 pub use fleet::{FleetRecord, RecoveryRecord, UserRequestRow, WorkRequestRow};
 
+#[path = "store_hook.rs"]
+mod hook;
+pub use hook::{is_schema_missing, HOOK_BUSY_TIMEOUT};
+
 #[path = "store_import.rs"]
 pub mod import;
 
 #[path = "store_queue.rs"]
 mod queue;
+
+#[path = "store_tasks.rs"]
+mod tasks;
 
 #[path = "store_resets.rs"]
 mod resets;
@@ -26,14 +33,27 @@ mod ghost;
 mod pr_events;
 #[path = "store_custom_workspace.rs"]
 mod custom_workspace;
+#[path = "store_archive.rs"]
+mod archive;
 #[path = "store_idle.rs"]
 mod idle;
 pub use idle::{DiskMeasurement, IdlePromptRecord};
 pub use pr_events::CursorKey;
+#[path = "store_fleet_events.rs"]
+mod fleet_events;
+pub use fleet_events::{FleetEvent, FleetEventKind, FleetEventQuery, NewFleetEvent, FLEET_EVENTS_RETENTION_MS};
 #[path = "store_messages.rs"]
 mod messages;
+#[path = "store_threads.rs"]
+mod threads;
+pub use threads::{pair_key, ThreadMessage, ThreadSummary};
+#[cfg(test)]
+pub(crate) use threads::test_session;
 #[path = "store_notifications.rs"]
 mod notifications;
+#[path = "store_grants.rs"]
+mod grants;
+pub use grants::{hash_text, normalize_ws, Grant, GrantState, GrantUse, UserPrompt, PROMPT_RETENTION_SECS};
 pub use notifications::StoredNotification;
 pub use messages::{MessageClock, UnreachableHeld};
 pub use queue::{Admission, AdmitError, HeldMessage, NewQueueEntry, QueueEntry, QueueKind, QueueState};
@@ -44,6 +64,15 @@ pub struct Store {
 
 
 impl Store {
+    /// Copies the database at `src` into `dst` with SQLite's backup API,
+    /// opening `src` read-only so the copy can never write to it.
+    pub fn mirror_copy(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<()> {
+        let from = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI)?;
+        let mut to = Connection::open(dst)?;
+        rusqlite::backup::Backup::new(&from, &mut to)?.run_to_completion(256, std::time::Duration::from_millis(5), None)?;
+        Ok(())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn = Connection::open(path)?;
         conn.execute_batch("
@@ -199,14 +228,19 @@ impl Store {
         fleet::migrate(&conn)?;
         harness_auth::migrate(&conn)?;
         queue::migrate(&conn)?;
+        tasks::migrate(&conn)?;
         ghost::migrate(&conn)?;
         messages::migrate(&conn)?;
+        threads::migrate(&conn)?;
+        fleet_events::migrate(&conn)?;
         Self::migrate_legacy_system_sender(&conn)?;
         Self::migrate_demote_recorded_fable(&conn)?;
         pr_events::migrate(&conn)?;
         notifications::migrate(&conn)?;
         idle::migrate(&conn)?;
         custom_workspace::migrate(&conn)?;
+        archive::migrate(&conn)?;
+        grants::migrate(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -324,6 +358,20 @@ impl Store {
             .transpose()?;
         let brain_reads = serde_json::to_string(&s.brain_reads)?;
         let conn = self.conn.lock().unwrap();
+        // One IMMEDIATE transaction: the previous-status read and the lifecycle
+        // event below must not interleave with another process's write of the
+        // same row, or both would log the same transition.
+        let tx = rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Immediate)?;
+        let conn: &Connection = &tx;
+        let previous_raw: Option<String> = conn
+            .query_row("SELECT status FROM sessions WHERE id = ?1", [&s.id], |r| r.get(0))
+            .optional()?;
+        let is_new = previous_raw.is_none();
+        let previous: Option<SessionStatus> =
+            previous_raw.and_then(|p| serde_json::from_str(&format!("\"{p}\"")).ok());
+        // `AwaitingReview` already logged `completed`; its reap is not a kill.
+        let was_live = previous.is_some_and(|p| !p.is_terminal() && p != SessionStatus::AwaitingReview);
+
         conn.execute(
             "INSERT INTO sessions (id,orchestrator_id,name,repo,status,agent_type,
              cost_usd,started_at,pr_number,pr_id,workspace_path,pid,model,context_tokens,
@@ -374,6 +422,39 @@ impl Store {
                 s.cleanup_result, s.cleanup_at, brain_reads, s.observed_model
             ],
         )?;
+        // A worker detached from a removed orchestrator has no orchestrator
+        // left to attribute to, but its `spawned` row remembers it.
+        let spawned_under: Option<Option<String>> = conn
+            .query_row(
+                "SELECT orchestrator_id FROM fleet_events WHERE session_id = ?1 AND kind = 'spawned'
+                 ORDER BY id DESC LIMIT 1",
+                [&s.id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let owner = s.orchestrator_id.clone().or(spawned_under.clone().flatten());
+        let lifecycle = if is_new && s.orchestrator_id.is_some() && !s.status.is_terminal() {
+            Some((FleetEventKind::Spawned, format!("Spawned {}", s.name), Some(serde_json::json!({"worker_type": s.worker_type, "repo": s.repo}))))
+        } else if was_live && s.status == SessionStatus::Terminated && (s.orchestrator_id.is_some() || spawned_under.is_some()) {
+            Some((FleetEventKind::Killed, "Terminated".to_string(), None))
+        } else {
+            None
+        };
+        if let Some((kind, summary, detail)) = lifecycle {
+            let logged = fleet_events::insert_fleet_event(conn, &NewFleetEvent {
+                at: crate::lifecycle::poller::now_millis(),
+                session_id: s.id.clone(),
+                orchestrator_id: owner,
+                kind,
+                summary,
+                reference: String::new(),
+                detail,
+            });
+            if let Err(e) = logged {
+                tracing::warn!("log {kind:?} of {}: {e}", s.id);
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -930,6 +1011,19 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Narrow status write: touches only `status` (and stamps `terminal_at`
+    /// when `terminal_at` is given and none is recorded), so it can't
+    /// clobber fields a concurrent writer owns the way `upsert_session` can.
+    pub fn set_session_status(&self, id: &str, status: &SessionStatus, terminal_at: Option<i64>) -> Result<bool> {
+        let status = serde_json::to_string(status)?.replace('"', "");
+        let conn = self.conn.lock().unwrap();
+        let changed = conn.execute(
+            "UPDATE sessions SET status=?2, terminal_at=COALESCE(terminal_at, ?3) WHERE id=?1",
+            params![id, status, terminal_at],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Clears `orchestrator_id`'s persisted runtime identity iff a row
     /// exists and its `root_pid` is exactly `expected_root_pid` — never a
     /// wildcard delete. Returns whether a row was actually cleared.
@@ -941,8 +1035,7 @@ impl Store {
     /// exact pid the caller already confirmed dead makes it a no-op instead.
     ///
     /// Only ever called from inside `spawn_util::relaunch_in_place` after a
-    /// confirmed-dead liveness probe — see
-    /// `docs/superpowers/specs/2026-10-22-orchestrator-identity-restart-design.md`.
+    /// confirmed-dead liveness probe.
     pub fn delete_dead_orchestrator_runtime(&self, orchestrator_id: &str, expected_root_pid: u32) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let changed = conn.execute(
@@ -1310,6 +1403,7 @@ impl Store {
         conn.execute("DELETE FROM session_messages WHERE session_id = ?1", [id])?;
         conn.execute("DELETE FROM merge_finish_nudges WHERE session_id = ?1", [id])?;
         conn.execute("DELETE FROM workspace_disk_cache WHERE session_id = ?1", [id])?;
+        conn.execute("DELETE FROM session_tasks WHERE session_id = ?1", [id])?;
         conn.execute("DELETE FROM session_conversations WHERE session_id = ?1", [id])?;
         conn.execute("DELETE FROM orchestrator_resets WHERE orchestrator_id = ?1", [id])?;
         conn.execute("DELETE FROM reset_flow_markers WHERE orchestrator_id = ?1", [id])?;
@@ -1360,6 +1454,11 @@ impl Store {
         )?;
         conn.execute(
             "DELETE FROM workspace_disk_cache WHERE session_id = ?1
+             OR session_id IN (SELECT id FROM sessions WHERE orchestrator_id = ?1 AND id NOT IN (SELECT id FROM orchestrators))",
+            [id],
+        )?;
+        conn.execute(
+            "DELETE FROM session_tasks WHERE session_id = ?1
              OR session_id IN (SELECT id FROM sessions WHERE orchestrator_id = ?1 AND id NOT IN (SELECT id FROM orchestrators))",
             [id],
         )?;

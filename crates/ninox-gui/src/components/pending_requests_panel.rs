@@ -1,5 +1,5 @@
 //! Pending Requests panel — surfaces every open `ninox user-request`
-//! escalation (spec: docs/superpowers/specs/2026-10-26-user-request-design.md).
+//! escalation.
 //! Populated purely by polling `Store::open_user_requests(None)` on the
 //! app's `PollSessions` tick (no event carries this; see
 //! `app::Message::PollSessions` and `app::App::pending_user_requests`).

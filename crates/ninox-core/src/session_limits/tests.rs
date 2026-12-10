@@ -377,6 +377,7 @@ fn summary_headline_matches_the_brief() {
     config.remote_machines.machines.push(MachineProfile {
         id: "m1".into(), label: "gpu-box".into(), ssh_target: "gpu".into(),
         remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
     });
     running(&store, "a", None);
     running(&store, "b", None);
@@ -393,6 +394,7 @@ fn locations_parse_by_name_id_or_label() {
     config.remote_machines.machines.push(MachineProfile {
         id: "m1".into(), label: "gpu-box".into(), ssh_target: "gpu".into(),
         remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
     });
     assert_eq!(parse_location(&config, "local").unwrap(), None);
     assert_eq!(parse_location(&config, "m1").unwrap(), Some("m1".into()));

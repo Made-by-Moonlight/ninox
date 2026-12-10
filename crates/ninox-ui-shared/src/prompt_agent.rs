@@ -1,4 +1,4 @@
-//! The ninox prompt agent (MLOPS-5415): a per-machine singleton session
+//! The ninox prompt agent: a per-machine singleton session
 //! backing the "Ask ninox" prompt. GUI, TUI and the CLI (`ninox prompt
 //! ask/clear/status`, see `cli.rs`'s `Command::Prompt` dispatch) all call
 //! the functions here directly — never shell out to the CLI binary.
@@ -605,12 +605,31 @@ fn relaunch_cmd(config: &AppConfig, spec: &WorkerTypeSpec, session: &Session, pr
     }
 }
 
+/// Whether `--resume <claude_session_id>` has a conversation to open.
+/// `claude --resume` on a missing one exits at once, taking the tmux session
+/// with it before streaming can attach. `transcript_dir` is `None` for a
+/// harness without Claude's transcript layout — nothing to check there.
+fn conversation_exists(transcript_dir: Option<PathBuf>, claude_session_id: Option<&str>) -> bool {
+    match (transcript_dir, claude_session_id) {
+        (Some(dir), Some(sid)) => dir.join(format!("{sid}.jsonl")).is_file(),
+        _ => true,
+    }
+}
+
 async fn relaunch(
     store: Arc<Store>, config: &AppConfig, sessions_dir: &Path, id: &str, session: Session, prefer_resume: bool,
 ) -> anyhow::Result<bool> {
-    let _ = runtime::kill_session(id).await;
     let workspace = session.workspace_path.clone()
         .unwrap_or_else(|| AppConfig::prompt_agent_workspace_dir().to_string_lossy().to_string());
+    // Check the directory claude will actually start in (the fallback above
+    // when the row has none), not just the stored path.
+    let launch_row = Session { workspace_path: Some(workspace.clone()), ..session.clone() };
+    let resumable = conversation_exists(transcript_dir_for(&launch_row), session.claude_session_id.as_deref());
+    if prefer_resume && !resumable {
+        tracing::warn!("{id}: no Claude conversation for the stored session id — starting fresh instead of --resume");
+    }
+    let prefer_resume = prefer_resume && resumable;
+    let _ = runtime::kill_session(id).await;
     // `is_orchestrator: true` only selects this helper's plain-directory
     // recreation path (never worktree recreation) if the dir went missing
     // — the prompt agent's scratch dir carries no git semantics either way.
@@ -883,7 +902,7 @@ mod tests {
         assert_eq!(new_output_since("hi", 50), ("hi".to_string(), 2));
     }
 
-    /// The MLOPS-5416 regression: a crash-resume used to launch with
+    /// The PROJ-5416 regression: a crash-resume used to launch with
     /// `--dangerously-skip-permissions`, leaving only the deny rules in force.
     #[test]
     fn relaunch_with_prefer_resume_never_skips_permissions() {
@@ -904,6 +923,20 @@ mod tests {
 
         let fresh = relaunch_cmd(&config, &spec, &session, false);
         assert!(!fresh.resumed && !fresh.base_cmd.contains(skip), "{}", fresh.base_cmd);
+    }
+
+    #[test]
+    fn resume_needs_the_stored_conversation_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("conv-1.jsonl"), "").unwrap();
+
+        assert!(conversation_exists(Some(dir.path().to_path_buf()), Some("conv-1")));
+        assert!(!conversation_exists(Some(dir.path().to_path_buf()), Some("gone")));
+        // Missing directory (the workspace never ran claude): nothing to resume.
+        assert!(!conversation_exists(Some(dir.path().join("absent")), Some("conv-1")));
+        // No transcript layout to check, or no stored id: keep the old behaviour.
+        assert!(conversation_exists(None, Some("conv-1")));
+        assert!(conversation_exists(Some(dir.path().to_path_buf()), None));
     }
 
     /// A user config overriding the `prompt` type with enforcement off still
@@ -1266,8 +1299,15 @@ mod tests {
         let sessions_dir = tempfile::tempdir().unwrap();
         let workspace_dir = tempfile::tempdir().unwrap();
         let config = fake_harness_config("prompt-fake-restart");
+        let projects_dir = tempfile::tempdir().unwrap();
+        let _env = ProjectsDirEnv::set(projects_dir.path());
 
         ask_impl(st.clone(), &config, sessions_dir.path(), workspace_dir.path(), &id, "first question").await.unwrap();
+        // The conversation the crashed session leaves behind — a resume needs it on disk.
+        let first = st.get_session(&id).unwrap().unwrap();
+        let transcripts = transcript_dir_for(&first).unwrap();
+        std::fs::create_dir_all(&transcripts).unwrap();
+        std::fs::write(transcripts.join(format!("{}.jsonl", first.claude_session_id.unwrap())), "").unwrap();
         tokio::time::sleep(Duration::from_millis(400)).await;
         ninox_core::runtime::kill_session(&id).await.unwrap();
         assert!(!ninox_core::runtime::has_session(&id).await, "precondition: pane is dead");
@@ -1283,6 +1323,56 @@ mod tests {
         // confirms `--resume` was chosen over a fresh `interactive_args` start.
         assert!(screen.contains("resumed"), "restart must prefer --resume: {screen}");
         assert!(screen.contains("after the crash"), "{screen}");
+    }
+
+    /// PROJ-6151: `claude --resume` on a conversation that is gone exits at
+    /// once, so the restart must start fresh and re-send the role brief.
+    #[tokio::test]
+    async fn ask_restarts_fresh_when_the_stored_conversation_is_gone() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let id = format!("prompt-agent-test-restart-no-transcript-{}", std::process::id());
+        let st = store();
+        let sessions_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let config = fake_harness_config("prompt-fake-no-transcript");
+        let projects_dir = tempfile::tempdir().unwrap();
+        let _env = ProjectsDirEnv::set(projects_dir.path());
+
+        ask_impl(st.clone(), &config, sessions_dir.path(), workspace_dir.path(), &id, "first question").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        ninox_core::runtime::kill_session(&id).await.unwrap();
+
+        ask_impl(st.clone(), &config, sessions_dir.path(), workspace_dir.path(), &id, "after the crash").await.unwrap();
+        // The brief is long: read deep scrollback, not the last screenful.
+        let screen = screen_with(&id, "after the crash").await;
+        let alive = ninox_core::runtime::has_session(&id).await;
+        let _ = ninox_core::runtime::kill_session(&id).await;
+
+        assert!(alive, "session is live again after the restart");
+        assert!(!screen.contains("resumed"), "no conversation to resume: {screen}");
+        assert!(screen.contains(BRIEF_OPENING), "a fresh start re-sends the role brief: {screen}");
+        assert!(screen.contains("after the crash"), "{screen}");
+    }
+
+    /// Points `NINOX_CLAUDE_PROJECTS_DIR` at a tempdir for one test. The
+    /// variable is process-wide, so holders are serialised.
+    struct ProjectsDirEnv {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ProjectsDirEnv {
+        fn set(dir: &Path) -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::set_var("NINOX_CLAUDE_PROJECTS_DIR", dir);
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for ProjectsDirEnv {
+        fn drop(&mut self) {
+            std::env::remove_var("NINOX_CLAUDE_PROJECTS_DIR");
+        }
     }
 
     #[tokio::test]

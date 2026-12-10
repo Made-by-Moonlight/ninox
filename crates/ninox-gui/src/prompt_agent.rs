@@ -1,6 +1,6 @@
 //! G2 (round-1 try-out feedback): the ninox prompt must actually deliver
 //! somewhere and show a reply, not just clear the draft. Two delivery
-//! paths, both real now that MLOPS-5415 (PR #263) has merged:
+//! paths, both real now that PROJ-5415 (PR #263) has merged:
 //!
 //! - A **directly-picked orchestrator** (the target chip's picker): the
 //!   same [`ninox_core::messaging::deliver_message`] call
@@ -113,7 +113,7 @@ mod tests {
     fn picked_orchestrator_delivery_never_gets_a_scope_prefix() {
         let target = PromptTarget::Orchestrator {
             id: "orch-1".into(),
-            name: "Bellhop".into(),
+            name: "Widgets".into(),
         };
         let delivery = resolve_delivery(&target, Some("Ninox"), "status?");
         assert_eq!(
@@ -131,8 +131,8 @@ mod tests {
         assert_eq!(PromptTarget::PromptAgent.label(), "ninox");
         let target = PromptTarget::Orchestrator {
             id: "o1".into(),
-            name: "Bellhop".into(),
+            name: "Widgets".into(),
         };
-        assert_eq!(target.label(), "Bellhop");
+        assert_eq!(target.label(), "Widgets");
     }
 }

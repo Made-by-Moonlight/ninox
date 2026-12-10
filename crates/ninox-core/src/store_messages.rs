@@ -112,6 +112,12 @@ impl Store {
             "DELETE FROM message_events WHERE id <= (SELECT MAX(id) FROM message_events) - ?1",
             params![MESSAGE_EVENTS_KEPT],
         )?;
+        if outcome == MessageOutcome::Delivered {
+            // The rollup is derived data: a failure must never fail the send.
+            if let Err(e) = super::threads::record(&conn, from, to, text, at) {
+                tracing::warn!("thread rollup for {to}: {e}");
+            }
+        }
         Ok(id)
     }
 

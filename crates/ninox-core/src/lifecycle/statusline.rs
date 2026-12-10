@@ -1,7 +1,6 @@
 //! Parses Claude Code's `statusLine` hook JSON payload (see
 //! <https://code.claude.com/docs/en/statusline#available-data>) and applies
-//! it to Ninox's session store. See `docs/superpowers/specs/
-//! 2026-07-06-statusline-context-cost-design.md` for the full design.
+//! it to Ninox's session store.
 
 use serde_json::Value;
 

@@ -220,6 +220,10 @@ enum Command {
         /// delivered-text prefix tag (defaults to `freeform`)
         #[arg(long, value_enum)]
         kind: Option<MessageKindArg>,
+        /// Short subject for the conversation, shown in the Swarm view when
+        /// this message crosses orchestrator trees (last one set wins)
+        #[arg(long)]
+        topic: Option<String>,
         /// Print the delivery receipt as JSON
         #[arg(long)]
         json: bool,
@@ -238,6 +242,31 @@ enum Command {
         /// `2h`, `1d`) or epoch milliseconds. Default `1d`.
         #[arg(long)]
         since: Option<String>,
+        /// Emit JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// The fleet event log: what landed and what broke (PR merges, CI
+    /// failures, completions, blocked/unblocked, spawns, kills), newest
+    /// first. For debugging; the GUI reads the same log over the API.
+    Events {
+        /// Only events at or after this: a duration back from now (`30m`,
+        /// `2h`, `1d`) or epoch milliseconds. Default `1d`.
+        #[arg(long)]
+        since: Option<String>,
+        /// Only these kinds (repeatable or comma-separated), e.g.
+        /// `--kind pr_merged,completed`
+        #[arg(long, value_delimiter = ',')]
+        kind: Vec<String>,
+        /// Only events of this orchestrator's workers
+        #[arg(long)]
+        orchestrator: Option<String>,
+        /// Only events of this session
+        #[arg(long)]
+        session: Option<String>,
+        /// At most this many (default 50)
+        #[arg(long)]
+        limit: Option<usize>,
         /// Emit JSON
         #[arg(long)]
         json: bool,
@@ -295,6 +324,29 @@ enum Command {
     /// session at this workspace. Invoked by Claude Code's own `statusLine`
     /// hook (see `.claude/settings.json`), not intended for direct use.
     Statusline,
+    /// Anchored grants: carry the user's own approval from an orchestrator
+    /// to its workers (see `ninox_core::prompt_anchor`).
+    Grant {
+        #[command(subcommand)]
+        action: crate::grant_cli::GrantAction,
+    },
+    /// List the user approvals forwarded to workers: quote, when typed,
+    /// worker, patterns, state, time left and use count. `ninox grants show
+    /// <id>` adds the full prompt and the audit trail of auto-allowed calls.
+    /// Agents see their own tree only; `--all` is for the user.
+    #[command(args_conflicts_with_subcommands = true)]
+    Grants {
+        #[command(subcommand)]
+        sub: Option<crate::grants_cli::GrantsSub>,
+        /// An orchestrator's grants (default: the caller's own tree, or all
+        /// of them for the user at a terminal)
+        orchestrator: Option<String>,
+        /// Every orchestrator's grants (user only)
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// File-based inbox drain hooks (installed in a worker's worktree
     /// settings only when `[messaging].mechanism = "inbox"` — see
     /// `ninox_core::inbox`). Invoked by Claude Code's own Stop/
@@ -326,6 +378,27 @@ enum Command {
         /// Emit JSON instead of the session board
         #[arg(long)]
         json: bool,
+        /// List archived fleets instead of the active ones
+        #[arg(long)]
+        archived: bool,
+    },
+    /// Archive an orchestrator and its worker tree: hide it from the fleet
+    /// views without deleting anything. Live sessions need `--stop`.
+    Archive {
+        /// The orchestrator to archive (id or name)
+        orchestrator: String,
+        /// Stop the live sessions in the tree, then archive
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Bring an archived fleet back into the fleet views and relaunch its
+    /// orchestrator, resuming its conversation where the harness can.
+    Unarchive {
+        /// The orchestrator to revive (id or name)
+        orchestrator: String,
+        /// Only unarchive; leave the orchestrator stopped
+        #[arg(long)]
+        no_relaunch: bool,
     },
     /// GitHub PR state as Ninox's watcher last saw it.
     Pr {
@@ -485,6 +558,12 @@ enum Command {
     /// machine profile (opaque connection metadata only — see
     /// `ninox_core::config::MachineProfile`).
     Machine {
+        #[command(subcommand)]
+        action: machine::MachineAction,
+    },
+    /// Bootstrap and connect a remote machine over SSH (same actions as
+    /// `ninox machine`; `ninox remote add <ssh-target>` is the usual entry).
+    Remote {
         #[command(subcommand)]
         action: machine::MachineAction,
     },
@@ -655,6 +734,11 @@ enum WorkerStatusAction {
     /// permission decision. Installed in both a worker's worktree settings
     /// and an orchestrator root's settings; not intended for direct use.
     HookPermission,
+    /// PostToolUse hook entry point (matcher: TodoWrite, TaskCreate,
+    /// TaskUpdate): mirrors the session's task list into ninox. Installed in
+    /// both a worker's worktree settings and an orchestrator root's
+    /// settings; not intended for direct use.
+    HookTasks,
     /// Declare that a session depends on another session
     Depend {
         /// The session (id or name) being depended on
@@ -749,6 +833,16 @@ mod send_cli_tests {
     }
 
     #[test]
+    fn send_topic_flag_is_optional() {
+        let args = Args::parse_from(["ninox", "send", "w1", "hello", "--topic", "queue rollout"]);
+        let Some(Command::Send { topic, .. }) = args.command else { panic!("expected Send") };
+        assert_eq!(topic.as_deref(), Some("queue rollout"));
+        let args = Args::parse_from(["ninox", "send", "w1", "hello"]);
+        let Some(Command::Send { topic, .. }) = args.command else { panic!("expected Send") };
+        assert!(topic.is_none());
+    }
+
+    #[test]
     fn send_kind_flag_overrides_the_default() {
         let args = Args::parse_from(["ninox", "send", "w1", "hello", "--kind", "status"]);
         let Some(Command::Send { kind, .. }) = args.command else { panic!("expected Send") };
@@ -762,6 +856,12 @@ mod send_cli_tests {
     /// any agent could forge a `--kind completion` message to suppress its
     /// own real done/retired notice without ever actually completing, or
     /// stamp `[system]` to impersonate a Ninox-generated notice.
+    #[test]
+    fn a_stale_grant_record_prompt_hook_still_parses_so_it_cannot_block_a_prompt() {
+        assert!(Args::try_parse_from(["ninox", "grant", "record-prompt"]).is_ok());
+        assert!(Args::try_parse_from(["ninox", "grant", "permission-request"]).is_ok());
+    }
+
     #[test]
     fn send_kind_rejects_completion() {
         assert!(Args::try_parse_from(["ninox", "send", "w1", "hello", "--kind", "completion"]).is_err());
@@ -1199,7 +1299,7 @@ enum BrainAction {
         content: Option<String>,
         /// Also write the entry to these other brains, beside your local
         /// brain, which always gets it (repeat the flag or comma-separate:
-        /// `--catalogue mlops,notes`). Each must be a brain this session
+        /// `--catalogue team,notes`). Each must be a brain this session
         /// reads and can write to. Pick the ones whose rules fit
         /// (`ninox brain rules`); none fitting means no flag.
         #[arg(long, visible_alias = "to", value_delimiter = ',')]
@@ -1422,6 +1522,18 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
         return result.map(ControlFlow::Continue);
     }
 
+    // The hook subcommands fire on every prompt of every orchestrator — same
+    // "stay fast" reasoning as Inbox below.
+    if let Some(Command::Grant { action }) = command {
+        crate::grant_cli::run(action, args.db.clone().unwrap_or_else(default_db_path)).await?;
+        return Ok(ControlFlow::Continue(()));
+    }
+
+    if let Some(Command::Grants { sub, orchestrator, all, json }) = command {
+        crate::grants_cli::run(args.db.clone().unwrap_or_else(default_db_path), sub, orchestrator, all, json).await?;
+        return Ok(ControlFlow::Continue(()));
+    }
+
     // Fires on every Stop/UserPromptSubmit turn of every worker with inbox
     // messaging enabled — same "stay fast, skip the heavy setup" reasoning
     // as Statusline above; this subcommand needs none of it either.
@@ -1521,9 +1633,9 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
         let cmd = command.unwrap();
 
         // Handle session board listing (prs: false) separately; doesn't need config/env
-        if let Command::List { prs: false, json } = cmd {
+        if let Command::List { prs: false, json, archived } = cmd {
             warn_if_daemon_down(args.port).await;
-            println!("{}", run_list_sessions(&store, json)?);
+            println!("{}", run_list_sessions(&store, json, archived)?);
             return Ok(ControlFlow::Continue(()));
         }
 
@@ -1679,6 +1791,10 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
                 run_worker_status_hook(db_path, WorkerStatusHookKind::Permission, now);
                 return Ok(ControlFlow::Continue(()));
             }
+            WorkerStatusAction::HookTasks => {
+                run_worker_status_hook(db_path, WorkerStatusHookKind::Tasks, now);
+                return Ok(ControlFlow::Continue(()));
+            }
             action => {
                 std::fs::create_dir_all(db_path.parent().unwrap())?;
                 let store = Store::open(&db_path)?;
@@ -1699,7 +1815,8 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
                     WorkerStatusAction::HookPrompt
                     | WorkerStatusAction::HookStop
                     | WorkerStatusAction::HookNeedsInput
-                    | WorkerStatusAction::HookPermission =>
+                    | WorkerStatusAction::HookPermission
+                    | WorkerStatusAction::HookTasks =>
                         unreachable!("hook verbs return above"),
                 };
                 println!("{}", run_worker_status(&store, parsed, self_session, now)?);
@@ -1733,7 +1850,7 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
     if let Some(Command::Service { action }) = command {
         return service::run(action).map(ControlFlow::Continue);
     }
-    if let Some(Command::Machine { action }) = command {
+    if let Some(Command::Machine { action } | Command::Remote { action }) = command {
         return machine::run(action).map(ControlFlow::Continue);
     }
     if let Some(Command::Update { check, force, version, app, channel, aws_profile, yes, no_restart, save_only }) = command {
@@ -1753,7 +1870,7 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
 
     // Reached only once every hot-path subcommand above has already
     // returned, so this never slows down an agent-invoked command — see
-    // MLOPS-5457. `AppConfig::load_or_default()` calls elsewhere already
+    // PROJ-5457. `AppConfig::load_or_default()` calls elsewhere already
     // cover the "best-effort config" case; this is the one place a plain
     // CLI invocation actually tells the user their config.toml is broken.
     if let Err(e) = AppConfig::load_detailed() {
@@ -1892,13 +2009,15 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
             run_orchestrate(store, config, port, db_path, name, prompt, no_attach, model, workspace).await
         }
         Some(Command::Tui) => unreachable!("Tui short-circuits and returns earlier in dispatch()"),
+        Some(Command::Archive { orchestrator, stop }) => run_archive(store, &orchestrator, stop).await,
+        Some(Command::Unarchive { orchestrator, no_relaunch }) => run_unarchive(store, &orchestrator, no_relaunch).await,
         Some(Command::Reap { session_ids, all, force, orchestrator_id }) => {
             run_reap(store, session_ids, all, force, orchestrator_id).await
         }
         Some(Command::Workspaces { action }) => {
             run_workspaces(&store, action).await
         }
-        Some(Command::Send { session_id, message, kind, json }) => {
+        Some(Command::Send { session_id, message, kind, topic, json }) => {
             let config = AppConfig::load_or_default();
             let sessions_dir = AppConfig::sessions_dir();
             // The sender is the CALLING process's own resolved identity —
@@ -1928,7 +2047,24 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
                 from.as_deref(), sender_pane.as_ref(), kind, &acp,
             )
             .await?;
+            if let (Some(topic), Some(from)) = (topic.as_deref(), from.as_deref()) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                if let Err(e) = store.set_thread_topic(from, &session_id, topic, now) {
+                    tracing::warn!("record thread topic: {e}");
+                }
+            }
             print_send_receipt(&receipt, json)
+        }
+        Some(Command::Events { since, kind, orchestrator, session, limit, json }) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            println!("{}", run_events(&store, since.as_deref(), &kind, orchestrator, session, limit, json, now)?);
+            Ok(())
         }
         Some(Command::Messages { to_me: _, to, since, json }) => {
             let to = match to {
@@ -1974,7 +2110,7 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
         Some(Command::Service { .. }) | Some(Command::Server { .. }) => {
             unreachable!("Service and Server short-circuit and return earlier in main()")
         }
-        Some(Command::Machine { .. }) => {
+        Some(Command::Machine { .. } | Command::Remote { .. }) => {
             unreachable!("Machine short-circuits and returns earlier in main()")
         }
         Some(Command::Update { .. }) => {
@@ -1993,6 +2129,12 @@ pub async fn dispatch(install_nx_alias: bool) -> anyhow::Result<ControlFlow<UiRe
         Some(Command::Inbox { action }) => {
             run_inbox(action, db_path);
             Ok(())
+        }
+        Some(Command::Grants { .. }) => {
+            unreachable!("Grants short-circuits and returns earlier in main()")
+        }
+        Some(Command::Grant { .. }) => {
+            unreachable!("Grant short-circuits and returns earlier in main()")
         }
         // Open/Close/List always short-circuit-return above before reaching
         // this match; unreachable in practice, but the compiler can't see
@@ -2942,6 +3084,9 @@ async fn run_spawn_opts(
             ),
         },
     };
+    if let Some(parent) = &orchestrator_id {
+        refuse_archived_parent(&store, parent)?;
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -3476,6 +3621,52 @@ fn cancel_queued_workers(store: &Store, orch_id: &str, ids: &[String], all: bool
     Ok(cancelled)
 }
 
+async fn run_archive(store: Arc<Store>, reference: &str, stop: bool) -> anyhow::Result<()> {
+    let id = crate::archive::resolve_orchestrator(&store, reference)?;
+    let engine = Engine::new(store);
+    let plan = engine.plan_archive(&id).map_err(|e| anyhow::anyhow!("{}", crate::archive::describe_error(&e)))?;
+    if stop {
+        // Stopping the caller's own pane would end this command mid-way.
+        let me = std::env::var("NINOX_SESSION").ok();
+        if me.as_deref().is_some_and(|m| plan.live.iter().any(|s| s.id == m)) {
+            anyhow::bail!("run `ninox archive --stop` from outside this fleet: it would stop the session running it");
+        }
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    match engine.archive_orchestrator(&id, stop, now).await {
+        Ok(stopped) => {
+            print!("{}", crate::archive::describe_plan(&ninox_core::events::ArchivePlan { live: Vec::new(), queued: Vec::new(), ..plan.clone() }));
+            if !stopped.is_empty() {
+                println!("stopped: {}", stopped.join(", "));
+            }
+            println!("{id}: archived (revive with `ninox unarchive {id}`)");
+            Ok(())
+        }
+        Err(e) => {
+            eprint!("{}", crate::archive::describe_error(&e));
+            if matches!(e, ninox_core::events::ArchiveError::NeedsStop(_)) {
+                eprintln!("\nre-run with --stop to stop them and archive");
+            }
+            std::process::exit(1)
+        }
+    }
+}
+
+async fn run_unarchive(store: Arc<Store>, reference: &str, no_relaunch: bool) -> anyhow::Result<()> {
+    use crate::archive::ReviveOutcome;
+    let id = crate::archive::resolve_orchestrator(&store, reference)?;
+    let config = AppConfig::load_or_default();
+    let engine = Engine::new(store);
+    match crate::archive::revive_orchestrator(engine, &id, &config, false, !no_relaunch).await {
+        Ok(ReviveOutcome::Unarchived) => println!("{id}: unarchived"),
+        Ok(ReviveOutcome::Resumed(_)) => println!("{id}: unarchived and resumed (conversation intact); its workers stay stopped"),
+        Ok(ReviveOutcome::Fresh(_)) => println!("{id}: unarchived and relaunched on a fresh conversation (the harness cannot resume); its workers stay stopped"),
+        Ok(ReviveOutcome::Queued(msg)) => println!("{id}: unarchived; {msg}"),
+        Err(e) => anyhow::bail!("{id}: unarchived, but the relaunch failed: {e}"),
+    }
+    Ok(())
+}
+
 async fn run_reap(
     store:           Arc<Store>,
     session_ids:     Vec<String>,
@@ -3503,6 +3694,9 @@ async fn run_reap(
     // with no workers.
     if !orchestrators.iter().any(|o| o.id == orch_id) {
         anyhow::bail!("no orchestrator named {orch_id} — check the id");
+    }
+    if store.is_archived_session(&orch_id)? {
+        anyhow::bail!("{orch_id} is archived — `ninox unarchive {orch_id}` first");
     }
 
     // Queued sessions have nothing to kill: reaping one just drops it from
@@ -4068,6 +4262,15 @@ pub struct SpawnedSession {
     pub warnings:  Vec<String>,
 }
 
+/// Spawning into an archived fleet would create a live session its owner can't see.
+pub(crate) fn refuse_archived_parent(store: &Store, parent: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !store.is_archived_session(parent)?,
+        "{parent} belongs to an archived fleet — `ninox unarchive <orchestrator>` it first, or spawn under another orchestrator"
+    );
+    Ok(())
+}
+
 /// `ninox spawn-sub-orchestrator`: real nested delegation, distinct from
 /// `run_spawn_orchestrator`'s peer semantics. Verifies the caller (either an
 /// already-verified orchestrator, or a worker whose `worker_type` grants
@@ -4112,6 +4315,7 @@ async fn run_spawn_sub_orchestrator(
         _ => anyhow::anyhow!("refusing to spawn a sub-orchestrator: caller could not be verified ({e})"),
     })?;
 
+    refuse_archived_parent(&store, &parent_id)?;
     let cap = config.nested_orchestration.max_depth;
     let depth = ninox_core::orchestrator_auth::orchestrator_depth(&store, &parent_id, cap)?;
     let new_depth = depth + 1;
@@ -4228,7 +4432,7 @@ pub async fn spawn_orchestrator_common_opts(
     // `orchestrator_id: None` unchanged.
     parent_orchestrator_id: Option<&str>,
     // The TUI/GUI spawn dialogs let a human pick an agent/catalogue per
-    // spawn (MLOPS-5350 item 1); every CLI call site keeps today's exact
+    // spawn (PROJ-5350 item 1); every CLI call site keeps today's exact
     // behavior by passing `None` here.
     agent_override: Option<ninox_core::config::AgentConfig>,
     brain_override: Option<ninox_core::brain_set::BrainSet>,
@@ -4461,7 +4665,7 @@ pub(crate) async fn launch_orchestrator(
     Ok(SpawnedSession { id, workspace: ws_str, queued: None, warnings })
 }
 
-/// The TUI's/GUI's Standalone-kind spawn with a worker type (MLOPS-5350
+/// The TUI's/GUI's Standalone-kind spawn with a worker type (PROJ-5350
 /// item 1) — a human/TUI-initiated interactive session, not an orchestrator-
 /// dispatched one-shot worker. Reuses `run_spawn`'s own worker-type
 /// resolution (hidden/`Orchestrator` rejected, unknown name rejected,
@@ -4702,9 +4906,10 @@ pub fn orchestrator_initial_brief(id: &str, brief: &str, spawner: Option<&str>, 
 }
 
 /// A Standalone spawn's success criteria (the worker type's defaults) and
-/// the first message to send it, including capability discovery and any
-/// Definition-of-done block. A human-initiated standalone session reports
-/// to no orchestrator. `None` for an unknown or non-standalone type.
+/// the first message to send it, if any: the Definition-of-done block goes
+/// out whenever there's a prompt or criteria the session would otherwise
+/// never be told about. No orchestrator footer — a human-initiated standalone
+/// session reports to no one. `None` for an unknown or non-standalone type.
 pub fn standalone_initial_prompt(
     config: &AppConfig,
     id: &str,
@@ -4722,15 +4927,9 @@ fn standalone_prompt_for(
     prompt: String,
 ) -> (Vec<ninox_core::worker_type::SuccessCriterion>, Option<String>) {
     let criteria = resolve_success_criteria(&spec.success, &[], false);
-    let mut message = compose_effective_prompt(prompt, id, "", config.pr_watch.enabled, &criteria, false);
-    message.push_str("\n\nNinox capabilities are available in this session. Run `ninox capabilities --worker` for the current list. Read the relevant instructions before using a capability:");
-    for cap in ninox_core::capabilities::for_audience(ninox_core::capabilities::Audience::Worker) {
-        if !(cap.enabled)(config) { continue; }
-        let Some(md) = cap.worker_md else { continue };
-        let Some(description) = ninox_core::capabilities::description(md) else { continue };
-        message.push_str(&format!("\n- .agents/skills/{}/SKILL.md: {}", cap.name, description));
-    }
-    (criteria, Some(message))
+    let message = (!prompt.trim().is_empty() || !criteria.is_empty())
+        .then(|| compose_effective_prompt(prompt, id, "", config.pr_watch.enabled, &criteria, false));
+    (criteria, message)
 }
 
 /// Delivers a freshly spawned session's first message once its harness has
@@ -5171,6 +5370,16 @@ async fn run_complete_with_github(
         row.self_completed_at = Some(now);
     }
     store.upsert_session(&row)?;
+    let detail = serde_json::json!({
+        "evidence": evidence,
+        "worker_type": row.worker_type,
+        "awaiting_review": awaiting_review,
+    });
+    if let Err(e) = ninox_core::fleet_events::emit(
+        &store, &session_id, ninox_core::store::FleetEventKind::Completed, summary.clone(), "", Some(detail), now,
+    ) {
+        tracing::warn!("ninox complete: log fleet event: {e}");
+    }
 
     if awaiting_review {
         println!("completed — awaiting orchestrator review: {summary}");
@@ -5553,6 +5762,30 @@ mod run_complete_tests {
     }
 
     #[tokio::test]
+    async fn complete_logs_exactly_one_completed_event_with_evidence_and_worker_type() {
+        let store = store();
+        let mut s = bare_session("w1");
+        s.worker_type = Some("Researcher".into());
+        s.success_criteria = vec![SuccessCriterion::ReportSent];
+        store.upsert_session(&s).unwrap();
+
+        let result = with_ninox_session("w1", || async {
+            run_complete_with_github(
+                store.clone(), AppConfig::default(), 0,
+                "report sent".into(), vec!["/tmp/report.md".into()], false, &FakeGithub::default(),
+            ).await
+        }).await;
+        assert!(result.is_ok(), "{result:?}");
+        let events = store.query_fleet_events(&Default::default()).unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].kind, ninox_core::store::FleetEventKind::Completed);
+        assert_eq!(events[0].summary, "report sent");
+        let detail = events[0].detail.as_ref().unwrap();
+        assert_eq!(detail["evidence"][0], "/tmp/report.md");
+        assert_eq!(detail["worker_type"], "Researcher");
+    }
+
+    #[tokio::test]
     async fn complete_prints_its_result_before_any_reap_happens() {
         let store = store();
         let mut s = bare_session("w1");
@@ -5581,6 +5814,7 @@ mod run_complete_tests {
 /// with the actual error logged to stderr for debugging.
 fn run_inbox(action: InboxAction, db_path: PathBuf) {
     use std::io::Read;
+    let _deadline = ninox_core::worker_status::arm_hook_deadline("inbox");
     // Required by the Claude Code hook contract even though neither drain
     // action needs any of its fields: pending-message dedup via mark-
     // delivered already makes repeat Stop invocations (`stop_hook_active`)
@@ -5595,13 +5829,22 @@ fn run_inbox(action: InboxAction, db_path: PathBuf) {
     };
     let sessions_dir = inbox_sessions_dir();
 
-    let response = match action {
-        InboxAction::DrainStop   => ninox_core::inbox::drain_for_stop(&sessions_dir, &session_id),
-        InboxAction::DrainPrompt => ninox_core::inbox::drain_for_prompt_submit(&sessions_dir, &session_id),
+    let planned = match action {
+        InboxAction::DrainStop   => ninox_core::inbox::plan_drain_for_stop(&sessions_dir, &session_id),
+        InboxAction::DrainPrompt => ninox_core::inbox::plan_drain_for_prompt_submit(&sessions_dir, &session_id),
     };
-    let emitted_block = matches!((&action, &response), (InboxAction::DrainStop, Ok(Some(_))));
-    match response {
-        Ok(Some(json)) => println!("{json}"),
+    let emitted_block = matches!((&action, &planned), (InboxAction::DrainStop, Ok(Some(_))));
+    // Disarm before anything is printed or marked: a deadline exit between
+    // the two would lose a message for good. Print and flush first, then
+    // mark, so a kill in between duplicates a message instead.
+    drop(_deadline);
+    match planned {
+        Ok(Some(drain)) => {
+            use std::io::Write as _;
+            println!("{}", drain.response());
+            let _ = std::io::stdout().flush();
+            drain.commit(&sessions_dir, &session_id);
+        }
         Ok(None) => {}
         Err(e) => eprintln!("ninox inbox: {e}"),
     }
@@ -5610,7 +5853,7 @@ fn run_inbox(action: InboxAction, db_path: PathBuf) {
     // race with `worker-status hook-stop` (see run_worker_status_hook); any
     // failure is swallowed, same never-fail contract as the drain itself.
     if emitted_block {
-        if let Ok(store) = Store::open(&db_path) {
+        if let Ok(Some(store)) = Store::open_for_hook(&db_path) {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -5697,6 +5940,9 @@ async fn run_whoami(
 /// silence (spec's "never omit the identity block" requirement).
 async fn run_identity_hook(action: IdentityHookAction, db_path: PathBuf) {
     use std::io::Read;
+    let _deadline = ninox_core::worker_status::arm_hook_deadline_after(
+        "identity-hook", ninox_core::worker_status::HOOK_OUTPUT_DEADLINE,
+    );
     // Required by the Claude Code hook contract even though the reminder
     // doesn't need any of the payload's fields — see `run_inbox`'s identical
     // rationale.
@@ -5710,8 +5956,8 @@ async fn run_identity_hook(action: IdentityHookAction, db_path: PathBuf) {
     let env_session = std::env::var("NINOX_SESSION").ok().filter(|s| !s.is_empty());
     let caller_type = std::env::var("NINOX_CALLER_TYPE").ok().filter(|s| !s.is_empty());
     let cwd = std::env::current_dir().ok();
-    let reminder = match Store::open(&db_path) {
-        Ok(store) => {
+    let reminder = match Store::open_for_hook(&db_path) {
+        Ok(Some(store)) => {
             let config = AppConfig::load_or_default();
             match ninox_core::identity::resolve_for_caller(
                 &store, &config, env_session.as_deref(), cwd.as_deref(), caller_type.as_deref(),
@@ -5720,6 +5966,7 @@ async fn run_identity_hook(action: IdentityHookAction, db_path: PathBuf) {
                 Err(e) => format!("[ninox] identity unavailable: {e}"),
             }
         }
+        Ok(None) => "[ninox] identity unavailable: no store".to_string(),
         Err(e) => format!("[ninox] identity unavailable: {e}"),
     };
     println!("{}", serde_json::json!({
@@ -5734,6 +5981,9 @@ async fn run_identity_hook(action: IdentityHookAction, db_path: PathBuf) {
 /// session: any problem degrades to printing nothing.
 async fn run_session_setup(db_path: PathBuf) {
     use std::io::Read;
+    let _deadline = ninox_core::worker_status::arm_hook_deadline_after(
+        "session-setup", ninox_core::worker_status::HOOK_OUTPUT_DEADLINE,
+    );
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     let session_id = std::env::var("NINOX_SESSION").ok().filter(|s| !s.is_empty());
@@ -5759,7 +6009,7 @@ pub async fn session_setup_output(
         .ok()
         .and_then(|v| v.get("source").and_then(|s| s.as_str()).map(str::to_string))
         .unwrap_or_else(|| "startup".to_string());
-    let store = Store::open(db_path).ok()?;
+    let store = Store::open_for_hook(db_path).ok()??;
     let context =
         ninox_core::session_setup::session_context(&store, config, session_id?, &source, ninox_bin, sessions_dir).await?;
     Some(ninox_core::session_setup::hook_output(&context).to_string())
@@ -5778,6 +6028,9 @@ enum WorkerStatusHookKind {
     /// which install the identical entry. Both also install `Stop`/
     /// `UserPromptSubmit`, which is what clears the `Blocked` this sets.
     NeedsInput,
+    /// `PostToolUse` on the task-list tools (`TASK_LIST_MATCHER`): records
+    /// the list instead of an activity event.
+    Tasks,
     /// `PermissionRequest`, registered with matcher
     /// `ninox_core::worker_status::PERMISSION_REQUEST_MATCHER` (the tools
     /// that can actually need permission — not every tool call). Same two
@@ -5801,11 +6054,13 @@ fn run_worker_status_hook(
     now: i64,
 ) {
     use std::io::Read;
+    let _deadline = ninox_core::worker_status::arm_hook_deadline("worker-status");
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
 
-    let store = match Store::open(&db_path) {
-        Ok(store) => store,
+    let store = match Store::open_for_hook(&db_path) {
+        Ok(Some(store)) => store,
+        Ok(None) => return,
         Err(e) => {
             eprintln!("ninox worker-status: cannot open store: {e}");
             return;
@@ -5823,11 +6078,27 @@ fn run_worker_status_hook(
         Ok(Some(session_id)) => session_id,
         Ok(None) => return, // unidentifiable session — silently no-op, by contract
         Err(e) => {
-            eprintln!("ninox worker-status: {e}");
+            if !ninox_core::store::is_schema_missing(&e) {
+                eprintln!("ninox worker-status: {e}");
+            }
             return;
         }
     };
     let event = match kind {
+        WorkerStatusHookKind::Tasks => {
+            match ninox_core::session_tasks::record_hook_payload(&store, &session_id, &input, now) {
+                Ok(change) => {
+                    for item in change.iter().flat_map(|c| c.newly_completed()) {
+                        if let Err(e) = ninox_core::fleet_events::record_step_done(&store, &session_id, &item.text, now) {
+                            eprintln!("ninox worker-status: {e}");
+                        }
+                    }
+                }
+                Err(e) if ninox_core::store::is_schema_missing(&e) => {}
+                Err(e) => eprintln!("ninox worker-status: {e}"),
+            }
+            return;
+        }
         WorkerStatusHookKind::Prompt => ninox_core::worker_status::ActivityEvent::HookPrompt,
         // Pending inbox messages mean the sibling `inbox drain-stop` hook
         // will block this Stop and the agent continues working on the
@@ -5861,7 +6132,9 @@ fn run_worker_status_hook(
         }
     };
     if let Err(e) = ninox_core::worker_status::apply_activity(&store, &session_id, event, now) {
-        eprintln!("ninox worker-status: {e}");
+        if !ninox_core::store::is_schema_missing(&e) {
+            eprintln!("ninox worker-status: {e}");
+        }
     }
 }
 
@@ -6190,12 +6463,16 @@ pub fn status_slug(s: &SessionStatus) -> &'static str {
     }
 }
 
-pub(crate) fn run_list_sessions(store: &ninox_core::store::Store, json: bool) -> anyhow::Result<String> {
+pub(crate) fn run_list_sessions(store: &ninox_core::store::Store, json: bool, archived: bool) -> anyhow::Result<String> {
     use ninox_core::session_limits;
     let config = AppConfig::load_or_default();
     let queue = store.list_queue()?;
-    let crate::session_queue::QueueView { sessions, orchestrators, positions, limits } =
-        crate::session_queue::queue_view(store, &config)?;
+    let view = if archived {
+        crate::session_queue::archived_view(store, &config)?
+    } else {
+        crate::session_queue::queue_view(store, &config)?
+    };
+    let crate::session_queue::QueueView { sessions, orchestrators, positions, limits } = view;
     if json {
         // `sessions`/`orchestrators` stay raw store rows, so a consumer built
         // before `queued` existed still parses every status; waiting
@@ -6222,8 +6499,10 @@ pub(crate) fn run_list_sessions(store: &ninox_core::store::Store, json: bool) ->
                 "queued": l.queued,
             }))
             .collect();
+        let in_view: std::collections::HashSet<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         let sessions_json: Vec<serde_json::Value> = store.list_sessions()?
             .into_iter()
+            .filter(|s| in_view.contains(s.id.as_str()))
             .map(|s| {
                 let set = ninox_core::brain_set::BrainSet::from_session(&s, &config);
                 let mut v = serde_json::to_value(&s).unwrap_or_default();
@@ -6235,13 +6514,22 @@ pub(crate) fn run_list_sessions(store: &ninox_core::store::Store, json: bool) ->
             })
             .collect();
         return Ok(serde_json::to_string_pretty(&serde_json::json!({
-            "orchestrators": store.list_orchestrators()?,
+            "orchestrators": orchestrators.iter().map(|o| {
+                let mut v = serde_json::to_value(o).unwrap_or_default();
+                v["archived_at"] = serde_json::json!(store.orchestrator_archived_at(&o.id).ok().flatten());
+                v
+            }).collect::<Vec<_>>(),
             "sessions": sessions_json,
             "queue": queue_json,
             "limits": limits_json,
         }))?);
     }
-    let headline = crate::session_queue::limits_headline(&limits);
+    let headline = if archived {
+        let n = store.archived_orchestrators()?.len();
+        format!("{n} archived fleet{} — `ninox unarchive <orchestrator>` revives one", if n == 1 { "" } else { "s" })
+    } else {
+        crate::session_queue::limits_headline(&limits)
+    };
     let pr_summaries: std::collections::HashMap<String, String> =
         ninox_core::session_prs::for_sessions(store, sessions.iter())
             .into_iter()
@@ -6514,6 +6802,7 @@ async fn run_brain(action: BrainAction, store: Arc<Store>) -> anyhow::Result<()>
                     endpoint,
                     region,
                     cache_ttl_secs: ttl,
+                    wiki_pages: ninox_core::brain_sync::SyncToml::load(&brain_path)?.is_none_or(|existing| existing.wiki_pages),
                 };
                 cfg.save(&brain_path)?;
                 println!("remote set to {} for {}", cfg.remote, brain_path.display());
@@ -7525,14 +7814,18 @@ pub async fn bootstrap(
         return Ok(DaemonOutcome::ActedAsDaemon);
     }
 
-    tokio::spawn(setup);
-
+    // Checked before `setup` is spawned: `process::exit` runs C++ static
+    // destructors, and `setup` starts ONNX Runtime on a blocking worker whose
+    // schema registry those destructors would tear down mid-registration
+    // (a segfault, not the clean exit this path intends).
     if config.runtime.backend == ninox_core::runtime::Backend::Tmux {
         if let Err(e) = tmux::require_version().await {
             eprintln!("{e}");
             std::process::exit(1);
         }
     }
+
+    tokio::spawn(setup);
 
     Ok(DaemonOutcome::Ready(UiBootstrap {
         engine, orchestrator_root, brain, db_path, token, port,
@@ -7656,6 +7949,85 @@ fn run_messages(store: &Store, to: &str, since: Option<&str>, json: bool, now: i
         ));
     }
     Ok(out.trim_end().to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_events(
+    store: &Store,
+    since: Option<&str>,
+    kinds: &[String],
+    orchestrator: Option<String>,
+    session: Option<String>,
+    limit: Option<usize>,
+    json: bool,
+    now: i64,
+) -> anyhow::Result<String> {
+    use ninox_core::store::{FleetEventKind, FleetEventQuery};
+    let kinds = kinds.iter()
+        .map(|k| FleetEventKind::parse(k.trim()).ok_or_else(|| anyhow::anyhow!(
+            "unknown kind '{k}' — one of: {}",
+            FleetEventKind::ALL.map(|k| k.as_str()).join(", "),
+        )))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let events = store.query_fleet_events(&FleetEventQuery {
+        since: Some(parse_since(since.unwrap_or("1d"), now)?),
+        kinds,
+        orchestrator_id: orchestrator,
+        session_id: session,
+        limit: Some(limit.unwrap_or(50)),
+        ..Default::default()
+    })?;
+    if json {
+        return Ok(serde_json::to_string_pretty(&events)?);
+    }
+    if events.is_empty() {
+        return Ok("no events in that window".to_string());
+    }
+    Ok(events.iter().map(|e| {
+        let age_min = (now - e.at) / 60_000;
+        let reference = if e.reference.is_empty() { String::new() } else { format!(" [{}]", e.reference) };
+        format!("{age_min:>4}m ago  {:<18} {}  {}{reference}", e.kind.as_str(), e.session_id, e.summary)
+    }).collect::<Vec<_>>().join("\n"))
+}
+
+#[cfg(test)]
+mod run_events_tests {
+    use super::*;
+    use ninox_core::store::{FleetEventKind, NewFleetEvent};
+
+    fn store_with_events() -> Store {
+        let _iso = ninox_core::test_isolation::isolate();
+        let store = Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap();
+        let hour = 3_600_000;
+        for (at, session, kind) in [(0, "w1", FleetEventKind::Spawned), (2 * hour, "w1", FleetEventKind::PrMerged), (3 * hour, "w2", FleetEventKind::Completed)] {
+            store.record_fleet_event(&NewFleetEvent {
+                at, session_id: session.into(), orchestrator_id: Some("orch".into()), kind,
+                summary: format!("{} {session}", kind.as_str()), reference: String::new(), detail: None,
+            }).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn filters_by_window_kind_and_session_newest_first() {
+        let store = store_with_events();
+        let now = 3 * 3_600_000;
+        let all = run_events(&store, Some("30m"), &[], None, None, None, false, now).unwrap();
+        assert_eq!(all.lines().count(), 1, "{all}");
+        let all = run_events(&store, Some("0"), &[], None, None, None, false, now).unwrap();
+        assert!(all.lines().next().unwrap().contains("completed"), "{all}");
+        let merged = run_events(&store, Some("0"), &["pr_merged".into()], None, Some("w1".into()), None, true, now).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["kind"], "pr_merged");
+    }
+
+    #[test]
+    fn rejects_an_unknown_kind_naming_the_valid_ones() {
+        let store = store_with_events();
+        let err = run_events(&store, None, &["nope".into()], None, None, None, false, 0).unwrap_err().to_string();
+        assert!(err.contains("pr_merged") && err.contains("nope"), "{err}");
+    }
 }
 
 fn default_db_path() -> PathBuf {
@@ -7865,13 +8237,13 @@ mod brain_set_cli_tests {
         let _iso = ninox_core::test_isolation::isolate();
         let mut b = brains();
         b.config.brain.catalogues[2].write_rules_override = Some("only verified things".into());
-        ninox_core::brain_rules::write_brain_rules(&b.path("c"), "MLOps knowledge\nno secrets").unwrap();
+        ninox_core::brain_rules::write_brain_rules(&b.path("c"), "Team knowledge\nno secrets").unwrap();
         let set = BrainSet::select(&b.config, &["a".into(), "b".into(), "c".into()], Some("a")).unwrap();
         let out = run_brain_add_multi(&set, &b.config, &[], "concepts/x.md", &entry("x")).unwrap();
         let written: Vec<_> = out.iter().map(|(m, _)| m.clone()).collect();
         assert!(b.path("a").join("concepts/x.md").exists());
         let text = super::brain_add_followup(&set, &b.config, &written, "concepts/x.md");
-        assert!(text.contains("- c: brain rules: MLOps knowledge no secrets | local override (wins on conflict): only verified things"), "{text}");
+        assert!(text.contains("- c: brain rules: Team knowledge no secrets | local override (wins on conflict): only verified things"), "{text}");
         assert!(text.contains("ninox brain copy concepts/x.md --to c"), "{text}");
         assert!(!text.contains("- b:") && !text.contains("- a:"), "read-only and already-written brains are not targets: {text}");
     }
@@ -9965,15 +10337,8 @@ mod orchestrator_cli_tests {
         // caller's explicit agent argument must be what lands on the
         // session — the dialog's Agent/Model fields, not the type.
         let agent = ninox_core::config::AgentConfig { harness: "codex".to_string(), model: Some("o3".to_string()) };
-        let mut config = scratch_config();
-        config.harnesses.insert("codex".into(), ninox_core::harness::HarnessSpec {
-            enabled: true,
-            binary: Some("sh".into()),
-            interactive_args: vec!["-c".into(), "'printf \"❯ \\n\"; exec cat'".into()],
-            ..Default::default()
-        });
         let result = spawn_standalone_worker(
-            &store, &config, "standalone-explicit-agent".into(), existing_workspace(),
+            &store, &scratch_config(), "standalone-explicit-agent".into(), existing_workspace(),
             Some("Researcher".into()), agent, ninox_core::brain_set::BrainSet::single("/brain"), String::new(),
         ).await;
         if result.is_ok() {
@@ -10161,15 +10526,13 @@ mod orchestrator_cli_tests {
     fn standalone_initial_prompt_appends_the_definition_of_done() {
         let _iso = ninox_core::test_isolation::isolate();
         let config = ninox_core::config::AppConfig::default();
-        let (_, message) = crate::cli::standalone_initial_prompt(&config, "solo", "Implementor", "do x".into()).unwrap();
+        let (criteria, message) = crate::cli::standalone_initial_prompt(&config, "solo", "Implementor", "do x".into()).unwrap();
         let message = message.expect("a prompt is always sent");
         assert!(message.starts_with("do x") && message.contains("Definition of done"), "{message}");
         assert!(!message.contains("ninox send"), "a standalone session reports to no one: {message}");
 
         let (_, empty) = crate::cli::standalone_initial_prompt(&config, "solo", "Implementor", "  ".into()).unwrap();
-        let empty = empty.expect("capabilities must be advertised even without a task");
-        assert!(empty.contains("ninox capabilities --worker"));
-        assert!(empty.contains(".agents/skills/brain/SKILL.md"));
+        assert_eq!(empty.is_some(), !criteria.is_empty(), "with no prompt, only criteria are worth sending");
         assert!(crate::cli::standalone_initial_prompt(&config, "solo", "Orchestrator", "x".into()).is_none());
         assert!(crate::cli::standalone_initial_prompt(&config, "solo", "no-such-type", "x".into()).is_none());
     }
@@ -10830,9 +11193,9 @@ mod list_sessions_tests {
         let out = render_session_board(
             &group_sessions(vec![test_fixtures::session("w1", None, SessionStatus::PrOpen)], vec![]),
             &std::collections::HashMap::new(),
-            &[("w1".to_string(), "PR bellhop#1466 +3 · 1 failing".to_string())].into(),
+            &[("w1".to_string(), "PR widgets#1466 +3 · 1 failing".to_string())].into(),
         );
-        assert!(out.contains("PR bellhop#1466 +3 · 1 failing $1.50"), "{out}");
+        assert!(out.contains("PR widgets#1466 +3 · 1 failing $1.50"), "{out}");
         assert!(!out.contains("PR #42"), "{out}");
     }
 
@@ -11185,5 +11548,80 @@ mod worker_type_list_format_tests {
         let text = format_worker_type_list(&entries, &on_codex, false).unwrap();
         let orch = text.lines().skip_while(|l| !l.starts_with("Orchestrator")).nth(1).unwrap();
         assert!(orch.trim_start().starts_with("codex"), "the Orchestrator line shows the harness it runs on: {orch}");
+    }
+}
+
+#[cfg(test)]
+mod archive_list_tests {
+    use super::*;
+    use crate::cli::test_fixtures::session;
+    use ninox_core::types::{Orchestrator, SessionStatus};
+
+    #[test]
+    fn list_hides_archived_fleets_unless_asked() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let store = Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap();
+        for id in ["live-o", "old-o"] {
+            store.upsert_orchestrator(&Orchestrator { id: id.into(), name: id.into(), created_at: 1 }).unwrap();
+            store.upsert_session(&session(id, None, SessionStatus::Terminated)).unwrap();
+        }
+        store.upsert_session(&session("live-w", Some("live-o"), SessionStatus::Terminated)).unwrap();
+        store.upsert_session(&session("old-w", Some("old-o"), SessionStatus::Terminated)).unwrap();
+        store.archive_orchestrator("old-o", 7).unwrap();
+
+        let ids = |archived: bool| -> (Vec<String>, Vec<String>) {
+            let v: serde_json::Value = serde_json::from_str(&run_list_sessions(&store, true, archived).unwrap()).unwrap();
+            let names = |k: &str| v[k].as_array().unwrap().iter().map(|x| x["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+            (names("orchestrators"), names("sessions"))
+        };
+        let (o, s) = ids(false);
+        assert_eq!(o, ["live-o"]);
+        assert!(s.iter().all(|id| id.starts_with("live")), "{s:?}");
+        let (o, s) = ids(true);
+        assert_eq!(o, ["old-o"]);
+        assert!(s.iter().all(|id| id.starts_with("old")) && s.len() == 2, "{s:?}");
+
+        let v: serde_json::Value = serde_json::from_str(&run_list_sessions(&store, true, true).unwrap()).unwrap();
+        assert_eq!(v["orchestrators"][0]["archived_at"], 7);
+    }
+
+    #[test]
+    fn the_archived_view_nests_sub_orchestrators_without_orphans() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let store = Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap();
+        for id in ["root", "sub"] {
+            store.upsert_orchestrator(&Orchestrator { id: id.into(), name: id.into(), created_at: 1 }).unwrap();
+        }
+        store.upsert_session(&session("root", None, SessionStatus::Terminated)).unwrap();
+        store.upsert_session(&session("sub", Some("root"), SessionStatus::Terminated)).unwrap();
+        store.upsert_session(&session("sub-w", Some("sub"), SessionStatus::Terminated)).unwrap();
+        store.upsert_session(&session("root-w", Some("root"), SessionStatus::Terminated)).unwrap();
+        store.archive_orchestrator("root", 3).unwrap();
+
+        let view = crate::session_queue::archived_view(&store, &AppConfig::default()).unwrap();
+        let groups = group_sessions(view.sessions, view.orchestrators);
+        assert!(groups.iter().all(|(o, _)| o.is_some()), "orphans: {groups:?}");
+        let members = |id: &str| -> Vec<String> {
+            let (_, m) = groups.iter().find(|(o, _)| o.as_ref().is_some_and(|o| o.id == id)).unwrap();
+            m.iter().map(|s| s.id.clone()).collect()
+        };
+        assert!(members("root").contains(&"root-w".to_string()) && members("root").contains(&"sub".to_string()));
+        assert_eq!(members("sub"), ["sub-w"]);
+        assert_eq!(store.archived_orchestrators().unwrap().len(), 1, "one archived fleet, not two");
+    }
+
+    #[test]
+    fn spawning_under_an_archived_fleet_is_refused() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let store = Store::open(tempfile::tempdir().unwrap().keep().join("t.db")).unwrap();
+        store.upsert_orchestrator(&Orchestrator { id: "o".into(), name: "o".into(), created_at: 1 }).unwrap();
+        store.upsert_session(&session("o", None, SessionStatus::Terminated)).unwrap();
+        store.upsert_session(&session("w", Some("o"), SessionStatus::Terminated)).unwrap();
+        assert!(refuse_archived_parent(&store, "o").is_ok());
+        store.archive_orchestrator("o", 3).unwrap();
+        for id in ["o", "w"] {
+            let err = refuse_archived_parent(&store, id).unwrap_err().to_string();
+            assert!(err.contains("archived fleet") && err.contains("unarchive"), "{err}");
+        }
     }
 }

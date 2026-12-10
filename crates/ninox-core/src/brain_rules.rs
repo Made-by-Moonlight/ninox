@@ -172,8 +172,8 @@ mod tests {
     fn write_read_and_clear_brain_rules() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(read_brain_rules(dir.path()), None);
-        write_brain_rules(dir.path(), "  MLOps only.  ").unwrap();
-        assert_eq!(read_brain_rules(dir.path()).as_deref(), Some("MLOps only."));
+        write_brain_rules(dir.path(), "  Team only.  ").unwrap();
+        assert_eq!(read_brain_rules(dir.path()).as_deref(), Some("Team only."));
         write_brain_rules(dir.path(), "  ").unwrap();
         assert!(!rules_path(dir.path()).exists());
         write_brain_rules(dir.path(), "").unwrap();

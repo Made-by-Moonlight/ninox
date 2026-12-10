@@ -211,7 +211,7 @@ pub fn orchestrator_settings(
     for hook in capabilities::hooks_for(Audience::Orchestrator, config) {
         capability_pre_tool_use.push(serde_json::json!({
             "matcher": hook.matcher,
-            "hooks": [{"type": "command", "command": script_cmd(hook.script_name), "timeout": 5}]
+            "hooks": [{"type": "command", "command": script_cmd(hook.script_name), "timeout": crate::worker_status::HOOK_TIMEOUT_SECS}]
         }));
     }
 
@@ -236,6 +236,12 @@ pub fn orchestrator_settings(
         serde_json::json!({
             "matcher": "AskUserQuestion|ExitPlanMode",
             "hooks": [hook("worker-status hook-needs-input")]
+        }),
+        // Asks the user, in Claude Code's own dialog, before a `grant confirm`
+        // activates `--allow` patterns outside ninox's safe list.
+        serde_json::json!({
+            "matcher": "Bash",
+            "hooks": [hook("grant pre-tool-use")]
         }),
     ];
     pre_tool_use.extend(capability_pre_tool_use);
@@ -267,7 +273,11 @@ pub fn orchestrator_settings(
         // same belt-and-suspenders pairing workers get: a fresh
         // human message also supersedes a stale Blocked.
         "Stop":             [{ "hooks": [hook("worker-status hook-stop")] }],
-        "UserPromptSubmit": [{ "hooks": prompt_hooks }]
+        "UserPromptSubmit": [{ "hooks": prompt_hooks }],
+        "PostToolUse": [{
+            "matcher": crate::worker_status::TASK_LIST_MATCHER,
+            "hooks": [hook("worker-status hook-tasks")]
+        }]
     });
     // Role, skills pointer, identity and any pending reset snapshot, on every
     // SessionStart source. Replaces the identity-only SessionStart entry: the
@@ -666,6 +676,11 @@ mod tests {
             "orchestrator PermissionRequest must be scoped identically to the worker-worktree entry",
         );
 
+        let task_cmds = hook_commands(&settings, "PostToolUse");
+        assert_eq!(task_cmds.len(), 1, "{task_cmds:?}");
+        assert!(task_cmds[0].ends_with("worker-status hook-tasks"), "{task_cmds:?}");
+        assert_eq!(settings["hooks"]["PostToolUse"][0]["matcher"], crate::worker_status::TASK_LIST_MATCHER);
+
         let stop_cmds = hook_commands(&settings, "Stop");
         assert_eq!(stop_cmds.len(), 1, "{stop_cmds:?}");
         assert!(stop_cmds[0].ends_with("worker-status hook-stop"), "{stop_cmds:?}");
@@ -673,6 +688,37 @@ mod tests {
         let prompt_cmds = hook_commands(&settings, "UserPromptSubmit");
         assert_eq!(prompt_cmds.len(), 1, "{prompt_cmds:?}");
         assert!(prompt_cmds[0].ends_with("worker-status hook-prompt"), "{prompt_cmds:?}");
+        assert!(!prompt_cmds.iter().any(|c| c.contains("grant")), "no hook may record anchors: {prompt_cmds:?}");
+    }
+
+    #[tokio::test]
+    async fn setup_orchestrator_root_registers_every_ninox_hook_with_the_shared_timeout() {
+        let _iso = crate::test_isolation::isolate();
+        let root = tempdir().unwrap().keep();
+        let mut config = AppConfig::default();
+        config.role_rehydration.enabled = true;
+        config.pr_watch.enabled = true;
+        setup_orchestrator_root(&root, &config, "ninox", "/cfg.toml").await.unwrap();
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(root.join(".claude").join("settings.local.json")).unwrap(),
+        ).unwrap();
+
+        let mut seen = Vec::new();
+        for (event, groups) in settings["hooks"].as_object().unwrap() {
+            for hook in groups.as_array().unwrap().iter().flat_map(|g| g["hooks"].as_array().unwrap()) {
+                let command = hook["command"].as_str().unwrap();
+                if command.contains("subagent-blocker") { continue; }
+                assert_eq!(
+                    hook["timeout"], crate::worker_status::HOOK_TIMEOUT_SECS,
+                    "{event}: {command}",
+                );
+                seen.push(command.to_string());
+            }
+        }
+        assert!(seen.iter().any(|c| c.ends_with("worker-status hook-prompt")), "{seen:?}");
+        assert!(seen.iter().any(|c| c.ends_with("session-setup")), "{seen:?}");
+        assert!(seen.iter().any(|c| c.ends_with("grant pre-tool-use")), "the confirm guard is missing: {seen:?}");
     }
 
     #[tokio::test]

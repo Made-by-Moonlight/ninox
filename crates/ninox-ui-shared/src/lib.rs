@@ -2,6 +2,7 @@
 //! `ninox-tui` (ratatui) binaries: session lifecycle CLI commands, the
 //! shared daemon/engine bootstrap, and toolkit-neutral theme/input types.
 
+pub mod archive;
 pub mod brain_edit;
 pub mod brain_sources;
 pub mod cli;
@@ -13,6 +14,8 @@ pub mod fleet;
 pub mod fleet_import;
 pub mod ghost_accept;
 pub mod ghost_view;
+pub mod grant_cli;
+pub mod grants_cli;
 pub mod idle_cli;
 pub mod input;
 pub mod machine;

@@ -322,6 +322,51 @@ impl InboxMessagingConfig {
 // PR watch configuration
 // ---------------------------------------------------------------------------
 
+/// Which top-level layout the desktop app's first nav tab shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuiView {
+    /// Session tree on the left, the selected session's terminal filling the rest.
+    Agent,
+    #[default]
+    Fleet,
+    Swarm,
+}
+
+impl GuiView {
+    pub const ALL: [GuiView; 3] = [GuiView::Agent, GuiView::Fleet, GuiView::Swarm];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Fleet => "fleet",
+            Self::Swarm => "swarm",
+        }
+    }
+
+    /// Label of the first nav tab.
+    pub fn tab_label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agents",
+            Self::Fleet => "Fleet",
+            Self::Swarm => "Swarm",
+        }
+    }
+}
+
+/// `[gui]` — desktop-app-only preferences.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiConfig {
+    #[serde(default)]
+    pub view: GuiView,
+}
+
+impl GuiConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Consolidated PR watching, on by default.
 ///
 /// On: one batched GraphQL query per tick covers every watched PR —
@@ -345,6 +390,24 @@ fn default_pr_watch_enabled() -> bool {
 impl Default for PrWatchConfig {
     fn default() -> Self {
         Self { enabled: default_pr_watch_enabled() }
+    }
+}
+
+/// `[spawn]`: folders the spawn dialogs offer. Edit through the helpers in
+/// `crate::spawn_workspaces`, which keep entries validated and unique.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnConfig {
+    /// Preset workspace folders, in the order they are offered. `~` allowed.
+    #[serde(default)]
+    pub workspaces: Vec<String>,
+    /// One of `workspaces`, prefilled when spawning a standalone session.
+    #[serde(default)]
+    pub default_workspace: Option<String>,
+}
+
+impl SpawnConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -579,8 +642,7 @@ impl Default for PrEventsConfig {
 }
 
 /// Hard cap on `ninox spawn-sub-orchestrator` nesting depth. A request that
-/// would exceed it is rejected outright — see
-/// `docs/superpowers/specs/2026-10-21-nested-orchestration-design.md`.
+/// would exceed it is rejected outright.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NestedOrchestrationConfig {
     #[serde(default = "default_max_orchestrator_depth")]
@@ -626,8 +688,7 @@ impl PlanProposalsConfig {
 // ---------------------------------------------------------------------------
 
 /// Opt-in (default OFF) session self-identification (`ninox whoami` and its
-/// `UserPromptSubmit`/`SessionStart` reminder hooks) — see
-/// `docs/superpowers/specs/2026-10-05-session-self-identification-design.md`.
+/// `UserPromptSubmit`/`SessionStart` reminder hooks).
 /// Off (default) while hook-wiring rolls out: the `whoami` capability isn't
 /// advertised and no reminder hooks are seeded, but the `ninox whoami`
 /// command itself always works regardless of this flag.
@@ -692,8 +753,7 @@ impl LimitsConfig {
 // Remote machines configuration
 // ---------------------------------------------------------------------------
 
-/// Opt-in (default OFF) SSH-connected remote machines — see
-/// `docs/superpowers/specs/2026-10-05-remote-sessions-design.md`.
+/// Opt-in (default OFF) SSH-connected remote machines.
 ///
 /// Mirrors Herdr's security model exactly: ninox implements no auth of its
 /// own here. Every field below is opaque connection *identity*, never
@@ -732,6 +792,36 @@ pub struct MachineProfile {
     /// machine without losing its saved connection metadata.
     #[serde(default)]
     pub enabled: bool,
+    /// What `remote add` set up on the machine. Never holds credentials.
+    #[serde(default, skip_serializing_if = "MachineBootstrap::is_default")]
+    pub bootstrap: MachineBootstrap,
+}
+
+/// How a remote's engine is kept running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteServiceKind {
+    /// A systemd user unit (`ninox service install`).
+    Systemd,
+    /// A supervised tmux session running a shell loop, for hosts without a
+    /// systemd user session (containers).
+    Launcher,
+}
+
+/// Non-secret setup state recorded by `remote add` / `remote repair`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineBootstrap {
+    #[serde(default)]
+    pub service: Option<RemoteServiceKind>,
+    /// Claude isn't logged in on the remote yet.
+    #[serde(default)]
+    pub needs_login: bool,
+}
+
+impl MachineBootstrap {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl MachineProfile {
@@ -806,8 +896,7 @@ impl Default for WorkspacesConfig {
 /// hash doesn't disambiguate two worktrees building the same crate
 /// name/version, so `cargo test --workspace` can silently reuse another
 /// worktree's stale or deleted test binary — confirmed for both
-/// mechanisms, not just `CARGO_TARGET_DIR` (see
-/// `docs/superpowers/plans/2026-10-29-shared-build-cache-plan.md`). Prefer
+/// mechanisms, not just `CARGO_TARGET_DIR`. Prefer
 /// `RUSTC_WRAPPER = "sccache"`, which caches compiled objects by content
 /// hash rather than by target-dir path, so it stays correct across
 /// worktrees while still sharing the compile cache.
@@ -1288,6 +1377,12 @@ pub struct AppConfig {
     /// `PrWatchConfig`.
     #[serde(default)]
     pub pr_watch: PrWatchConfig,
+    /// Desktop view choice — see `GuiConfig`.
+    #[serde(default, skip_serializing_if = "GuiConfig::is_default")]
+    pub gui: GuiConfig,
+    /// Preset workspace folders for the spawn dialogs — see `SpawnConfig`.
+    #[serde(default, skip_serializing_if = "SpawnConfig::is_default")]
+    pub spawn: SpawnConfig,
     /// Automatic reset-from-plan at a context threshold — see
     /// `OrchestratorResetConfig`.
     #[serde(default)]
@@ -1359,7 +1454,7 @@ pub struct AppConfig {
     #[serde(default)]
     pub limits: LimitsConfig,
     /// Agent-harness registry overrides/extensions (`[harnesses.<name>]`).
-    /// Builtin specs for claude-code/codex/opencode/ori/aider/pi apply
+    /// Builtin specs for claude-code/codex/opencode/aider/freebuff/pi apply
     /// when a name is absent here. See `crate::harness`. Kept last so TOML
     /// serialization emits this table-of-tables after every scalar field.
     #[serde(default)]
@@ -1405,6 +1500,8 @@ impl Default for AppConfig {
             messaging:        None,
             inbox_messaging:  InboxMessagingConfig::default(),
             pr_watch:         PrWatchConfig::default(),
+            gui:              GuiConfig::default(),
+            spawn:            SpawnConfig::default(),
             orchestrator_reset: OrchestratorResetConfig::default(),
             update:           UpdateConfig::default(),
             github:           GithubConfig::default(),
@@ -1451,7 +1548,7 @@ impl std::error::Error for ConfigParseError {}
 
 impl ConfigParseError {
     /// The single sentence every surface (CLI stderr, TUI footer, GUI
-    /// banner) shows verbatim — see MLOPS-5457.
+    /// banner) shows verbatim — see PROJ-5457.
     pub fn banner_message(&self) -> String {
         match self.line {
             Some(line) => format!(
@@ -1739,6 +1836,7 @@ impl AppConfig {
                 endpoint: endpoint.clone(),
                 region: region.clone(),
                 cache_ttl_secs: ttl.unwrap_or(0),
+                wiki_pages: true,
             })
         };
         if self.brain.remote.is_some() && brain_path == self.configured_brain_path() {
@@ -1753,7 +1851,7 @@ impl AppConfig {
 
     /// Falls back to `~/ninox/orchestrators` when `orchestrator_root` is
     /// unset. This moved off `<config_dir>/ninox/orchestrator` (an
-    /// OS-private, easy-to-miss location) in MLOPS-4659; the change only
+    /// OS-private, easy-to-miss location) in PROJ-4659; the change only
     /// affects the fallback, not the `[orchestrator_root]` override, and
     /// existing users on the old default simply start fresh at the new path
     /// on next launch — their old orchestrator directory is left in place
@@ -1889,7 +1987,7 @@ impl AppConfig {
 
     /// Absent file → `Ok(default)`. Present and valid → `Ok(parsed)`.
     /// Present but invalid → `Err` with the line/column the parser points
-    /// at, instead of silently falling back to defaults — see MLOPS-5457.
+    /// at, instead of silently falling back to defaults — see PROJ-5457.
     pub fn load_detailed() -> std::result::Result<Self, ConfigParseError> {
         let p = Self::path();
         if !p.exists() { return Ok(Self::default()); }
@@ -1952,7 +2050,7 @@ impl AppConfig {
 
     /// Refuses to write when the on-disk file exists but no longer parses
     /// as a valid `AppConfig` (nothing to safely back up or merge with —
-    /// see MLOPS-5457's HARD SAFETY requirement), otherwise backs up the
+    /// see PROJ-5457's HARD SAFETY requirement), otherwise backs up the
     /// previous file to `config.toml.bak` and writes atomically.
     pub fn save(&self) -> Result<()> {
         let p = Self::path();
@@ -2018,6 +2116,26 @@ pub(crate) fn with_env_override<T>(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn gui_view_defaults_to_fleet_and_round_trips() {
+        assert_eq!(AppConfig::default().gui.view, GuiView::Fleet);
+        let missing: AppConfig = toml::from_str("port = 1234\n").unwrap();
+        assert_eq!(missing.gui.view, GuiView::Fleet);
+        let empty_table: AppConfig = toml::from_str("[gui]\n").unwrap();
+        assert_eq!(empty_table.gui.view, GuiView::Fleet);
+        for v in GuiView::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.gui.view = v;
+            let text = toml::to_string(&cfg).unwrap();
+            let back: AppConfig = toml::from_str(&text).unwrap();
+            assert_eq!(back.gui.view, v, "{text}");
+        }
+        let mut cfg = AppConfig::default();
+        cfg.gui.view = GuiView::Agent;
+        assert!(toml::to_string(&cfg).unwrap().contains("view = \"agent\""));
+        assert!(!toml::to_string(&AppConfig::default()).unwrap().contains("[gui]"));
+    }
 
     #[test]
     fn update_applies_to_the_file_not_a_stale_copy() {
@@ -2265,9 +2383,10 @@ mod tests {
         let profile = MachineProfile {
             id: "11111111-1111-1111-1111-111111111111".into(),
             label: "build-box".into(),
-            ssh_target: "dev@10.0.0.5".into(),
+            ssh_target: "alice@10.0.0.5".into(),
             remote_session: "default".into(),
             enabled: true,
+            bootstrap: Default::default(),
         };
         let value = toml::Value::try_from(&profile).unwrap();
         let table = value.as_table().unwrap();
@@ -2288,6 +2407,7 @@ mod tests {
             ssh_target: "me@laptop.local".into(),
             remote_session: "default".into(),
             enabled: true,
+            bootstrap: Default::default(),
         });
         fs::write(&path, toml::to_string(&cfg).unwrap()).unwrap();
         let loaded: AppConfig = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -2306,24 +2426,26 @@ mod tests {
     }
 
     #[test]
-    fn runtime_backend_defaults_to_tmux_and_round_trips() {
+    fn runtime_backend_defaults_to_ptyd_and_round_trips() {
         use crate::runtime::Backend;
-        assert_eq!(AppConfig::default().runtime.backend, Backend::Tmux);
+        assert_eq!(AppConfig::default().runtime.backend, Backend::Ptyd);
         let legacy: AppConfig = toml::from_str("port = 8080\nfont_size = 13.0\n").unwrap();
-        assert_eq!(legacy.runtime.backend, Backend::Tmux);
+        assert_eq!(legacy.runtime.backend, Backend::Ptyd);
+        let pinned: AppConfig = toml::from_str("[runtime]\nbackend = \"tmux\"\n").unwrap();
+        assert_eq!(pinned.runtime.backend, Backend::Tmux);
 
-        let cfg = AppConfig { runtime: RuntimeConfig { backend: Backend::Ptyd }, ..AppConfig::default() };
+        let cfg = AppConfig { runtime: RuntimeConfig { backend: Backend::Tmux }, ..AppConfig::default() };
         let serialized = toml::to_string(&cfg).unwrap();
-        assert!(serialized.contains("[runtime]\nbackend = \"ptyd\""), "{serialized}");
+        assert!(serialized.contains("[runtime]\nbackend = \"tmux\""), "{serialized}");
         let loaded: AppConfig = toml::from_str(&serialized).unwrap();
-        assert_eq!(loaded.runtime.backend, Backend::Ptyd);
+        assert_eq!(loaded.runtime.backend, Backend::Tmux);
 
         let with_harness = AppConfig {
             harnesses: [("x".to_string(), crate::harness::HarnessSpec::default())].into(),
             ..cfg
         };
         let loaded: AppConfig = toml::from_str(&toml::to_string(&with_harness).unwrap()).unwrap();
-        assert_eq!(loaded.runtime.backend, Backend::Ptyd);
+        assert_eq!(loaded.runtime.backend, Backend::Tmux);
     }
 
     #[test]

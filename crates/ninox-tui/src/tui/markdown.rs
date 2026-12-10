@@ -348,7 +348,7 @@ fn merge(chars: Vec<(char, Style)>) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
 
-    const ANSWER: &str = "## Plan\n\nBellhop's dashboard work is spread over **two** sessions; I'd split the migration into one orchestrator with three workers, each owning a slice of the `resources` API port so they can land independently.\n\n1. Map every panel's query against the old API, including the long-tail admin pages nobody has opened since the last reorg.\n2. Port the panels.\n- a bullet with [a link](https://example.com) and [[wiki-entry]]\n\n```rust\nfn main() { println!(\"a very long line of code that will certainly not fit inside a narrow terminal column at all, not even close\"); }\n```\n\nThat's it.";
+    const ANSWER: &str = "## Plan\n\nWidgets's dashboard work is spread over **two** sessions; I'd split the migration into one orchestrator with three workers, each owning a slice of the `resources` API port so they can land independently.\n\n1. Map every panel's query against the old API, including the long-tail admin pages nobody has opened since the last reorg.\n2. Port the panels.\n- a bullet with [a link](https://example.com) and [[wiki-entry]]\n\n```rust\nfn main() { println!(\"a very long line of code that will certainly not fit inside a narrow terminal column at all, not even close\"); }\n```\n\nThat's it.";
 
     fn text(l: &Line) -> String {
         l.spans.iter().map(|s| s.content.as_ref()).collect()
@@ -370,11 +370,11 @@ mod tests {
     #[test]
     fn paragraphs_wrap_at_word_boundaries() {
         let lines = rendered(120);
-        let para: Vec<&String> = lines.iter().filter(|l| l.contains("Bellhop") || l.contains("so they can land")).collect();
+        let para: Vec<&String> = lines.iter().filter(|l| l.contains("Widgets") || l.contains("so they can land")).collect();
         assert_eq!(para.len(), 2, "{lines:#?}");
         assert!(para.iter().all(|l| !l.ends_with(' ') && !l.starts_with(' ')));
         let wide = rendered(200);
-        assert!(wide.iter().any(|l| l.contains("Bellhop") && l.contains("so they can land")), "fits on one 200-col line");
+        assert!(wide.iter().any(|l| l.contains("Widgets") && l.contains("so they can land")), "fits on one 200-col line");
     }
 
     #[test]

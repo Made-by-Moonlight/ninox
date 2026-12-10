@@ -79,6 +79,33 @@ pub fn classify_blocked(note: Option<&str>) -> BlockedKind {
     }
 }
 
+/// What a hook-driven `Blocked` note says the user must do, e.g.
+/// `Waiting for your approval: kubectl apply -f x.yaml`. `None` when `note`
+/// isn't a hook-written awaiting note.
+pub fn hook_blocked_reason(note: Option<&str>) -> Option<String> {
+    let note = note?;
+    let detail = note.strip_prefix(HOOK_AWAITING_MARKER)?;
+    match classify_blocked(Some(note)) {
+        BlockedKind::AwaitingPermission => {
+            let rest = detail.strip_prefix("permission:")?.trim();
+            let (tool, cmd) = match rest.split_once(" `") {
+                Some((tool, cmd)) => (tool, cmd.strip_suffix('`').unwrap_or(cmd)),
+                None => (rest, ""),
+            };
+            Some(match (tool, cmd) {
+                (_, "") => format!("Waiting for your approval: {tool}"),
+                ("Bash", cmd) => format!("Waiting for your approval: {cmd}"),
+                (tool, detail) => format!("Waiting for your approval: {tool} {detail}"),
+            })
+        }
+        BlockedKind::AskingQuestion => Some(
+            if detail.contains("ExitPlanMode") { "Waiting for your plan approval" } else { "Waiting for your answer" }
+                .to_string(),
+        ),
+        BlockedKind::Plain => None,
+    }
+}
+
 /// Whether `session` is currently an *explicit*, self-declared `Blocked` —
 /// i.e. `Blocked` with no [`HOOK_AWAITING_MARKER`] note. This must never be
 /// overwritten by a hook-driven awaiting event (which would silently lose
@@ -147,6 +174,21 @@ pub fn apply_activity(
     }
     let (state, note) = match event {
         ActivityEvent::Explicit { state, note } => (state, note),
+        ActivityEvent::HookStop { turn_continues: true } if session.activity == ActivityState::Working => {
+            // Already Working, but stamp the continuation so a slower
+            // parallel `hook-stop` that started earlier sees a newer
+            // `activity_since` and skips its Idle write.
+            if session.activity_since.is_some_and(|since| since >= now) {
+                return Ok(None);
+            }
+            session.activity_since = Some(now);
+            if !store.update_session_activity(
+                &session.id, session.activity, session.activity_note.as_deref(), session.activity_since,
+            )? {
+                return Ok(None);
+            }
+            return Ok(Some(session));
+        }
         ActivityEvent::HookPrompt | ActivityEvent::HookStop { turn_continues: true } => {
             if session.activity == ActivityState::Working {
                 return Ok(None);
@@ -155,6 +197,14 @@ pub fn apply_activity(
         }
         ActivityEvent::HookStop { turn_continues: false } => {
             if session.activity == ActivityState::Idle {
+                return Ok(None);
+            }
+            // `inbox drain-stop` runs in parallel and stamps Working at a later
+            // `now` when it blocks this Stop; a slower Stop that started
+            // earlier must not overwrite that.
+            if session.activity == ActivityState::Working
+                && session.activity_since.is_some_and(|since| since > now)
+            {
                 return Ok(None);
             }
             // A hook-driven "awaiting" Blocked (tagged via
@@ -180,12 +230,14 @@ pub fn apply_activity(
             if is_explicit_blocked(&session) {
                 return Ok(None);
             }
-            (ActivityState::Blocked, Some(format_permission_note(&tool_name, &tool_input)))
+            let note = format_permission_note(&tool_name, &tool_input);
+            (ActivityState::Blocked, Some(note))
         }
     };
     if session.activity == state && session.activity_note == note {
         return Ok(None);
     }
+    let was_blocked = session.activity == ActivityState::Blocked;
     if session.activity != state {
         session.activity_since = Some(now);
     }
@@ -201,7 +253,23 @@ pub fn apply_activity(
     )? {
         return Ok(None);
     }
+    log_blocked_transition(store, &session, was_blocked, now);
     Ok(Some(session))
+}
+
+fn log_blocked_transition(store: &Store, session: &Session, was_blocked: bool, now: i64) {
+    use crate::store::FleetEventKind;
+    let logged = if session.activity == ActivityState::Blocked {
+        let summary = session.activity_note.clone().unwrap_or_else(|| "Blocked".to_string());
+        crate::fleet_events::emit(store, &session.id, FleetEventKind::NeedsYou, summary, "", None, now)
+    } else if was_blocked {
+        crate::fleet_events::emit(store, &session.id, FleetEventKind::Unblocked, "Resumed", "", None, now)
+    } else {
+        return;
+    };
+    if let Err(e) = logged {
+        tracing::warn!("log fleet event for {}: {e}", session.id);
+    }
 }
 
 /// Identify which session a `worker-status` invocation belongs to.
@@ -301,10 +369,8 @@ pub fn hook_payload_tool_input(payload: &str) -> Option<serde_json::Value> {
 /// `hook-permission` verbs above. `ninox_bin_quoted` is the ninox binary
 /// path, already single-quoted by the caller (the default macOS config dir
 /// contains a space, so an unquoted path would be split into two argv
-/// tokens by the shell that ultimately runs this command). `timeout` is in
-/// SECONDS, not milliseconds, per Claude Code's hook contract — 5 gives
-/// these fast, local-filesystem-only handlers a generous margin without
-/// risking an accidental multi-minute hang on a hook error.
+/// tokens by the shell that ultimately runs this command). The timeout is
+/// [`HOOK_TIMEOUT_SECS`].
 ///
 /// Shared by the two places that seed these hooks — worker worktrees
 /// (`spawn_util::ensure_statusline_settings`) and orchestrator roots
@@ -314,7 +380,64 @@ pub fn hook_entry(ninox_bin_quoted: &str, cmd: &str) -> serde_json::Value {
     serde_json::json!({
         "type": "command",
         "command": format!("{ninox_bin_quoted} {cmd}"),
-        "timeout": 5
+        "timeout": HOOK_TIMEOUT_SECS
+    })
+}
+
+/// Registered `timeout` for every ninox-written hook, in SECONDS per Claude
+/// Code's hook contract. Only a backstop: handlers enforce
+/// [`HOOK_DEADLINE`] themselves, because a registered timeout both delays the
+/// user's prompt and discards the hook's output.
+pub const HOOK_TIMEOUT_SECS: u64 = 15;
+
+/// Self-imposed deadline for a hook handler; past it the process exits 0
+/// without output.
+pub const HOOK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Deadline for hooks whose stdout is the point (`identity-hook`,
+/// `session-setup`): dropping it silently loses the session's role and
+/// context, so it sits just under [`HOOK_TIMEOUT_SECS`] and only guards a
+/// true hang.
+pub const HOOK_OUTPUT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(12);
+
+/// Cancels the deadline armed by [`arm_deadline`] when dropped.
+pub struct DeadlineGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Run `on_expire` on a background thread once `deadline` passes, unless the
+/// returned guard is dropped first.
+pub fn arm_deadline(
+    deadline: std::time::Duration,
+    on_expire: impl FnOnce() + Send + 'static,
+) -> DeadlineGuard {
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancelled.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(deadline);
+        if !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            on_expire();
+        }
+    });
+    DeadlineGuard(cancelled)
+}
+
+/// Arm [`HOOK_DEADLINE`] for the named hook: on expiry print one line to
+/// stderr and exit 0, leaving stdout untouched. Hold the guard for the
+/// handler's whole body.
+pub fn arm_hook_deadline(hook: &'static str) -> DeadlineGuard {
+    arm_hook_deadline_after(hook, HOOK_DEADLINE)
+}
+
+/// [`arm_hook_deadline`] with an explicit `deadline`.
+pub fn arm_hook_deadline_after(hook: &'static str, deadline: std::time::Duration) -> DeadlineGuard {
+    arm_deadline(deadline, move || {
+        eprintln!("ninox {hook}: timed out after {}s, skipped", deadline.as_secs());
+        std::process::exit(0);
     })
 }
 
@@ -330,8 +453,50 @@ pub fn hook_entry(ninox_bin_quoted: &str, cmd: &str) -> serde_json::Value {
 /// scoped identically, not drift into one being broader than the other.
 pub const PERMISSION_REQUEST_MATCHER: &str = "Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch";
 
+/// Claude Code's task-list tools, which the `PostToolUse` `hook-tasks` entry
+/// mirrors into `session_tasks`. Shared by the worker and orchestrator
+/// install sites, like [`PERMISSION_REQUEST_MATCHER`].
+pub const TASK_LIST_MATCHER: &str = "TodoWrite|TaskCreate|TaskUpdate";
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_stale_stop_does_not_idle_a_turn_the_inbox_already_continued() {
+        let store = test_store();
+        seed(&store, "s1", None, SessionStatus::Working, 0);
+        // Session is already Working from the prompt (since 50) when inbox
+        // drain-stop blocks the Stop at 300.
+        apply_activity(&store, "s1", ActivityEvent::HookPrompt, 50).unwrap();
+        apply_activity(&store, "s1", ActivityEvent::HookStop { turn_continues: true }, 300).unwrap();
+        // hook-stop started at 200 but its write landed last.
+        assert!(apply_activity(&store, "s1", ActivityEvent::HookStop { turn_continues: false }, 200).unwrap().is_none());
+        assert_eq!(store.get_session("s1").unwrap().unwrap().activity, ActivityState::Working);
+        // The Stop that really ends the continued turn (later than 300) still applies.
+        assert!(apply_activity(&store, "s1", ActivityEvent::HookStop { turn_continues: false }, 400).unwrap().is_some());
+    }
+
+    #[test]
+    fn hook_entry_uses_the_shared_timeout_as_a_backstop() {
+        let entry = hook_entry("'/bin/ninox'", "worker-status hook-prompt");
+        assert_eq!(entry["timeout"], HOOK_TIMEOUT_SECS);
+        assert!(HOOK_TIMEOUT_SECS > 3 * HOOK_DEADLINE.as_secs());
+        assert!(HOOK_OUTPUT_DEADLINE.as_secs() < HOOK_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn deadline_fires_when_the_handler_overruns() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _guard = arm_deadline(std::time::Duration::from_millis(30), move || tx.send(()).unwrap());
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok());
+    }
+
+    #[test]
+    fn deadline_is_cancelled_when_the_handler_finishes() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(arm_deadline(std::time::Duration::from_millis(30), move || tx.send(()).unwrap()));
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    }
+
     use super::*;
     use crate::types::SessionStatus;
     use tempfile::tempdir;
@@ -714,6 +879,24 @@ mod tests {
         let updated = apply_activity(&store, "s1", ActivityEvent::HookStop { turn_continues: false }, 200).unwrap();
         assert!(updated.is_some(), "stop must clear a resolved hook-driven awaiting state");
         assert_eq!(activity_of(&store, "s1"), (ActivityState::Idle, None, Some(200)));
+    }
+
+    #[test]
+    fn blocked_and_unblocked_are_logged_once_per_transition() {
+        use crate::store::FleetEventKind::{NeedsYou, Unblocked};
+        let store = test_store();
+        seed(&store, "s1", None, SessionStatus::Working, 0);
+        let perm = || ActivityEvent::HookAwaitingPermission {
+            tool_name: "Bash".into(),
+            tool_input: serde_json::json!({"command": "kubectl apply"}),
+        };
+        apply_activity(&store, "s1", perm(), 100).unwrap();
+        apply_activity(&store, "s1", perm(), 150).unwrap();
+        apply_activity(&store, "s1", ActivityEvent::HookStop { turn_continues: false }, 200).unwrap();
+        apply_activity(&store, "s1", ActivityEvent::HookStop { turn_continues: false }, 210).unwrap();
+        apply_activity(&store, "s1", perm(), 300).unwrap();
+        let kinds: Vec<_> = store.query_fleet_events(&Default::default()).unwrap().iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [NeedsYou, Unblocked, NeedsYou]);
     }
 
     #[test]

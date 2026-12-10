@@ -47,10 +47,10 @@ pub const NINOX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Default)]
 pub struct SidebarState {
-    /// Orchestrators whose worker lists are expanded in the tree. A set,
-    /// not a single id — expanding one orchestrator must not collapse the
-    /// others (user directive).
-    pub expanded_orchestrators: std::collections::HashSet<OrchestratorId>,
+    /// Orchestrators whose worker lists are collapsed in the tree; every
+    /// group starts expanded, like the TUI sidebar. A set, not a single id —
+    /// collapsing one orchestrator must not affect the others.
+    pub collapsed_orchestrators: std::collections::HashSet<OrchestratorId>,
     pub show_notifications:    bool,
     /// The nav bar's pending-requests dropdown (`components::shell::nav`'s
     /// badge toggles this) — mirrors `show_notifications`'s own dropdown.
@@ -152,8 +152,7 @@ pub const UPDATE_INSTALLED_BODY: &str =
     "All ninox binaries are updated. Restart ninox, then use Restart server in the banner (or Settings) to run the new build in the server too; sessions are kept.";
 
 /// One orchestrator's registered goals/plan doc, as last read from disk.
-/// Keyed by `orchestrator_id` on `App::plan_docs` — see
-/// `docs/superpowers/specs/2026-08-26-orchestrator-plan-tracking-design.md`.
+/// Keyed by `orchestrator_id` on `App::plan_docs`.
 /// Not `Clone`/`Debug`-derived: `text_editor::Content` supports neither.
 #[derive(Default)]
 pub struct PlanDocState {
@@ -230,7 +229,7 @@ pub struct BrainViewState {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum View {
     /// The v1 shell's default tab — island/tree fleet view. Placeholder
-    /// centre content until the Fleet-islands PR (MLOPS-5339 PR 2).
+    /// centre content until the Fleet-islands PR (PROJ-5339 PR 2).
     #[default]
     Fleet,
     /// The existing Kanban (Working/PR Open/CI Failed/Review/Mergeable/
@@ -270,12 +269,37 @@ fn completes_double_click<K: PartialEq + Clone>(last: &mut Option<(K, Instant)>,
     is_double
 }
 
+/// The grid a session's view wants: what its canvas measured while the
+/// window estimate is still the one in force then (the layout signature),
+/// otherwise the estimate. A stale measurement is dropped.
+fn desired_grid(
+    measured: &mut HashMap<SessionId, MeasuredGrid>,
+    sid: &str,
+    estimate: (u16, u16),
+) -> (u16, u16) {
+    let Some(m) = measured.get_mut(sid) else { return estimate };
+    // Measured before any estimate was computed: adopt this one as baseline.
+    let baseline = *m.estimate.get_or_insert(estimate);
+    if baseline == estimate {
+        return m.grid;
+    }
+    measured.remove(sid);
+    estimate
+}
+
+/// A canvas-measured grid and the window estimate in force when it was taken.
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredGrid {
+    pub grid: (u16, u16),
+    pub estimate: Option<(u16, u16)>,
+}
+
 pub struct App {
     pub engine:             Arc<Engine>,
     pub config:             AppConfig,
     /// Set once at startup when `config.toml` fails to parse — stays until
     /// the file is fixed and the app restarts (no live file-watching). See
-    /// MLOPS-5457.
+    /// PROJ-5457.
     pub config_warning:     Option<String>,
     pub themes:             Themes,
     pub scheme:             ColorScheme,
@@ -304,6 +328,8 @@ pub struct App {
     /// Every PR each session is responsible for (tracked, watched, extra),
     /// open first; refreshed on the store poll.
     pub session_prs:     HashMap<SessionId, Vec<ninox_core::session_prs::SessionPr>>,
+    /// Each session's mirrored task list; source of the Fleet cards' status line.
+    pub session_tasks:   HashMap<SessionId, ninox_core::session_tasks::TaskList>,
     /// Latest GitHub rate-limit reading the poller stored, for the budget readout.
     pub github_budget:   Option<ninox_core::github_budget::GithubBudget>,
     store_poll_tick:     u32,
@@ -438,11 +464,27 @@ pub struct App {
     pub restore_modal: Option<crate::components::restore_modal::RestoreModal>,
     /// The Fleet toolbar's "Clean up finished" confirm, while open.
     pub reap_modal: Option<crate::components::reap_modal::ReapModal>,
+    /// The Fleet's "Archive…" confirm, while open.
+    pub archive_modal: Option<crate::components::archive_modal::ArchiveModal>,
+    /// The Fleet tab lists archived fleets (read-only) instead of the active ones.
+    pub show_archived: bool,
+    /// Archived orchestrator id → what its island card shows.
+    pub archived_info: HashMap<String, ArchivedInfo>,
+    pub archived_count: usize,
     pub delete_modal: Option<crate::components::delete_modal::DeleteModal>,
     /// Current terminal canvas dimensions, kept in sync by WindowResized.
     /// Used as the source of truth for all start_streaming + TerminalState::new calls.
     pub terminal_cols:   u16,
     pub terminal_rows:   u16,
+    /// Grid each session's canvas last measured (`Message::TerminalBounds`)
+    /// and the window estimate in force then. `resize_terminals` leaves a
+    /// terminal at its measured grid while that estimate is unchanged, so a
+    /// reflow with no layout change cannot overwrite the real fit; once the
+    /// estimate moves (window, rail, sidebar, panel) the estimate applies
+    /// again and the next measure wins.
+    pub measured_grids:  HashMap<SessionId, MeasuredGrid>,
+    /// Estimate `resize_terminals` last computed per session.
+    pub terminal_estimates: HashMap<SessionId, (u16, u16)>,
     pub window_width:    f32,
     /// How much of the nav bar's left edge the macOS traffic lights take
     /// (0 in full screen), as `titlebar::place_traffic_lights` last measured
@@ -459,6 +501,10 @@ pub struct App {
     /// `MousePressed` for that same click (delivered after it) doesn't
     /// treat it as a click outside the terminal.
     pub terminal_click_marker: bool,
+    /// When `NavigateSession` last focused the terminal. A press-driven
+    /// click (fleet card, search row) delivers its `MousePressed` right
+    /// after the navigation; that one must not read as a click outside.
+    pub nav_focus_at: Option<std::time::Instant>,
     pub session_more_open: bool,
     pub poll_tick: u32,
     pub session_more_hover: bool,
@@ -466,6 +512,13 @@ pub struct App {
     pub session_confirm: Option<crate::components::session_detail::Confirmable>,
     pub workspace_facts: HashMap<SessionId, ninox_core::workspace::WorkspaceFacts>,
     pub session_activity: HashMap<SessionId, Vec<ninox_core::types::MessageEvent>>,
+    /// Every grant, as the user sees them (see `ninox_core::grants_view`);
+    /// the Grants tab and the worker page read from here.
+    pub grants: Vec<ninox_core::grants_view::GrantRow>,
+    /// The expanded grant on the Grants tab and its full detail.
+    pub grant_open: Option<String>,
+    pub grant_detail: Option<ninox_core::grants_view::GrantDetail>,
+    pub grant_error: Option<String>,
     pub drag:            Option<DragTarget>,
     pub fleet_filter:    FleetFilter,
     pub last_fleet_scope: Option<OrchestratorId>,
@@ -478,7 +531,7 @@ pub struct App {
     /// routing isn't wired up yet (see `Message::NinoxPromptSubmitted`) —
     /// this only tracks what's currently typed.
     pub ninox_prompt_draft: String,
-    /// Fleet tab toolbar/selection state (MLOPS-5339 slice 2) — the island
+    /// Fleet tab toolbar/selection state (PROJ-5339 slice 2) — the island
     /// grid itself is recomputed from `sessions`/`orchestrators` on every
     /// render via `ninox_overview::islands::build_islands`, never cached
     /// here.
@@ -491,7 +544,7 @@ pub struct App {
     /// baseline (see `Message::FleetToggleFold`).
     pub fleet_compact:         bool,
     pub fleet_expanded_folds:  std::collections::HashSet<ninox_overview::islands::IslandKey>,
-    /// Fleet tab nav/selection state (MLOPS-5339 slice 3) — which island is
+    /// Fleet tab nav/selection state (PROJ-5339 slice 3) — which island is
     /// selected/opened, the current node selection within an opened island,
     /// and the left session tree's collapsed flag. A single
     /// `ninox_overview::nav::FleetNav` rather than separate fields so
@@ -526,6 +579,7 @@ pub struct App {
     /// disk on first visit, same as `worker_types`.
     pub remotes: crate::components::remotes::RemotesState,
     pub idle: crate::components::idle_view::IdleState,
+    pub swarm: crate::components::swarm::SwarmState,
     /// Who the ninox prompt's text goes to (G2) — defaults to the prompt
     /// agent, overridable via the `→ ninox ▾` target chip's picker.
     pub ninox_prompt_target: crate::prompt_agent::PromptTarget,
@@ -594,6 +648,19 @@ pub enum Message {
     NavigateWorkerTypes,
     NavigateRemotes,
     NavigateIdle,
+    /// Animation frame; only subscribed to while the Swarm tab shows.
+    SwarmTick,
+    /// A rail entry was clicked: pin it and open its session's terminal.
+    SwarmOpenEntry(String),
+    SwarmUnpin,
+    /// A card or zone header was clicked on the map.
+    SwarmOpenSession(String),
+    /// A rail quick action that sends a message to a session as the user.
+    SwarmSend { session_id: String, text: String },
+    SwarmOpenThread { a: String, b: String },
+    SwarmCloseDrawer,
+    SwarmDrawerDraft(String),
+    SwarmInterject,
     /// Idle tab: send one orchestrator (`Some`) or each orchestrator with
     /// idle workers (`None`) its own list.
     IdlePrompt(Option<String>),
@@ -665,15 +732,11 @@ pub enum Message {
     ToggleTreeCollapsed,
     /// Fleet tab: an island card was clicked. Only highlights it — a second
     /// click within the double-click window (checked in `App::apply`
-    /// against `fleet_last_island_click`) promotes this to `FleetOpenIsland`
+    /// against `fleet_last_island_click`) opens the island
     /// instead.
     FleetSelectIsland(ninox_overview::islands::IslandKey),
     /// A click on empty Fleet board space: deselects the card.
     FleetClearBoardSelection,
-    /// Fleet tab: open an island into the full-card view (double-click/
-    /// Enter on a card, or clicking an orchestrator row in the tree) —
-    /// switches to the Fleet tab if needed.
-    FleetOpenIsland(ninox_overview::islands::IslandKey),
     /// Fleet tab: return from an opened island to the grid, keeping it
     /// selected (Esc, or the breadcrumb's "Fleet" link).
     FleetCloseIsland,
@@ -826,7 +889,7 @@ pub enum Message {
     SpawnFormCustomModel(String),
     SpawnFormToggleBrain(String),
     SpawnFormBrainWrite(String),
-    /// The Type picker chose a worker type (MLOPS-5416, G4) — always one of
+    /// The Type picker chose a worker type (PROJ-5416, G4) — always one of
     /// `worker_type_registry().user_facing_names()`, never a hidden type.
     SpawnFormWorkerType(String),
     SpawnFormPrompt(iced::widget::text_editor::Action),
@@ -857,6 +920,10 @@ pub enum Message {
     WorkspacesPruneClicked,
     WorkspacesPruneDone(Result<usize, String>),
     SwitchDetailPanel(crate::components::session_detail::DetailPanel),
+    /// Expand or collapse a grant on the Grants tab.
+    GrantToggle(String),
+    /// Revoke a grant as its own orchestrator (it only narrows).
+    GrantRevoke(String),
     /// A non-edit `text_editor::Action` (click/drag/select/scroll) from one
     /// of the read-only per-block widgets in the Plan panel — applied to
     /// `plan_docs[orchestrator_id].blocks[block].content` so
@@ -920,6 +987,9 @@ pub enum Message {
     /// Pre-encoded bytes for a session's pane — the terminal widget's
     /// Option/Cmd+click cursor move (`terminal::cursor_move_bytes`).
     TerminalWrite { session_id: SessionId, bytes: Vec<u8> },
+    /// The terminal canvas's laid-out bounds no longer match its grid
+    /// (`terminal::grid_for_bounds`): resize the emulator and the pane.
+    TerminalBounds { session_id: SessionId, cols: u16, rows: u16 },
     WindowResized(iced::Size),
     /// `titlebar::place_traffic_lights`'s result, in window points.
     TrafficLightsPlaced(Option<f32>),
@@ -958,6 +1028,16 @@ pub enum Message {
     /// Flip the consolidated PR-watching toggle (`[pr_watch].enabled`,
     /// default on — see `ninox_core::config::PrWatchConfig`).
     SettingsTogglePrWatch,
+    /// Settings → Agents → spawn workspaces: the add field was edited.
+    SettingsWorkspaceDraft(String),
+    /// Validate the draft and add it as a preset.
+    SettingsWorkspaceAdd,
+    /// Open the native folder chooser; a pick is added straight away.
+    SettingsWorkspaceBrowse,
+    SettingsWorkspaceBrowsed(Option<String>),
+    SettingsWorkspaceRemove(String),
+    /// Make this preset the default, or clear the default with `None`.
+    SettingsWorkspaceDefault(Option<String>),
     /// Session-limits field edited (location: `None` = local).
     SettingsLimitInput(Option<String>, String),
     /// Session-limits field submitted: parse and save.
@@ -1165,6 +1245,15 @@ pub enum Message {
     RestoreFleetConfirm,
     RestoreFleetStarted(Result<String, String>),
     RestoreFleetClose,
+    /// Fleet toolbar: switch between the active and the archived fleets.
+    ArchivedToggle,
+    ArchiveOpen(SessionId),
+    ArchivePlanned { id: SessionId, plan: Result<ninox_core::events::ArchivePlan, String> },
+    ArchiveConfirm,
+    ArchiveDone(Result<String, String>),
+    ArchiveClose,
+    ReviveOrchestrator(SessionId),
+    ReviveDone(Result<String, String>),
     ReapFinishedOpen,
     ReapFinishedConfirm,
     /// Ids of the workers a confirmed clean-up reaped, and the first
@@ -1238,6 +1327,14 @@ fn adopts_terminal_status(known: &SessionStatus, from_store: &SessionStatus) -> 
 /// Mirrors the store's sessions into `known`, touching only what differs:
 /// untouched sessions are neither cloned nor written. Returns how many
 /// sessions were inserted or changed.
+/// One archived fleet as the Archived view summarises it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedInfo {
+    pub archived_at: i64,
+    pub workers:     usize,
+    pub summary:     Option<String>,
+}
+
 fn sync_db_sessions(known: &mut HashMap<SessionId, Session>, db_sessions: Vec<Session>) -> usize {
     let mut changed = 0;
     for session in db_sessions {
@@ -1555,7 +1652,7 @@ impl App {
         // `App::new` — which iced calls before the window is created — for
         // as long as it takes to shape all of them. With enough review
         // history that's long enough that no window ever appears
-        // (MLOPS-5188). Editors are hydrated lazily per PR instead, by
+        //. Editors are hydrated lazily per PR instead, by
         // `ensure_comment_editors`, only when a session with that PR
         // actually needs them shown.
         let mut review_threads: HashMap<PrId, Vec<Comment>> = HashMap::new();
@@ -1589,11 +1686,12 @@ impl App {
         let zoom = config.zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         config.zoom = zoom;
         let catalogues = config.catalogue_options();
+        let config_for_settings = config.clone();
         // "All sources" is the default whenever there's more than one
         // enabled catalogue to merge — `BrainIndex::open` is a cheap
         // connection-open-plus-schema-pragma (no file walking; `rebuild()`
         // is what's expensive), so opening a handful of them here doesn't
-        // touch the startup-time budget MLOPS-5338 protects. With zero or
+        // touch the startup-time budget PROJ-5338 protects. With zero or
         // one enabled catalogue this is exactly the caller's single `brain`,
         // unchanged.
         let (initial_brain, active_catalogue) =
@@ -1636,6 +1734,7 @@ impl App {
             prs:            HashMap::new(),
             ci_status:      HashMap::new(),
             session_prs,
+            session_tasks: engine.store.all_session_tasks().unwrap_or_default(),
             github_budget:  None,
             store_poll_tick: 0,
             review_threads,
@@ -1672,7 +1771,7 @@ impl App {
             reap_pending: HashMap::new(),
             next_client_generation: 0,
             model_lists:    HashMap::new(),
-            settings:       Default::default(),
+            settings:       crate::components::settings_panel::SettingsState::for_config(&config_for_settings),
             spawn_modal:    None,
             spawn_prompt:   iced::widget::text_editor::Content::new(),
             help_open:      false,
@@ -1686,12 +1785,18 @@ impl App {
             reset_flow: None,
             restore_modal: None,
             reap_modal: None,
+            archive_modal: None,
+            show_archived: false,
+            archived_info: HashMap::new(),
+            archived_count: 0,
             delete_modal: None,
             // Placeholders — corrected below by resize_terminals() using the
             // real default window size, so this never drifts out of sync with
             // main.rs's iced::window::Settings::default() (1024x768).
             terminal_cols:  140,
             terminal_rows:  50,
+            measured_grids: HashMap::new(),
+            terminal_estimates: HashMap::new(),
             // The default 1024×768 window in iced's zoomed logical px, until
             // the first resize reports the real size.
             window_width:   1024.0 / zoom as f32,
@@ -1703,12 +1808,17 @@ impl App {
             info_width:     crate::components::session_detail::SIDE_PANEL_WIDTH,
             terminal_focused: false,
             terminal_click_marker: false,
+            nav_focus_at: None,
             session_more_open: false,
             poll_tick: 0,
             session_more_hover: false,
             session_confirm: None,
             workspace_facts: HashMap::new(),
             session_activity: HashMap::new(),
+            grants: Vec::new(),
+            grant_open: None,
+            grant_detail: None,
+            grant_error: None,
             drag:            None,
             fleet_filter:    FleetFilter::default(),
             last_fleet_scope: None,
@@ -1728,6 +1838,7 @@ impl App {
             worker_types: crate::components::worker_types::WorkerTypesState::default(),
             remotes: crate::components::remotes::RemotesState::default(),
             idle: crate::components::idle_view::IdleState::default(),
+            swarm: crate::components::swarm::SwarmState::default(),
             ninox_prompt_target: crate::prompt_agent::PromptTarget::default(),
             ninox_reply_drawer: crate::prompt_agent::ReplyDrawer::default(),
             ninox_turn_select: HashMap::new(),
@@ -1743,6 +1854,10 @@ impl App {
         };
 
         Self::resize_terminals(&mut app);
+        if app.config.gui.view == ninox_core::config::GuiView::Swarm {
+            app.swarm.still = app.reduce_motion;
+            app.swarm.refresh(&app.engine.store, now_ms_i64());
+        }
 
         // After a reboot or crash under the `prompt` restore policy the
         // engine leaves a restore offer open; surface it like the TUI's
@@ -1756,7 +1871,13 @@ impl App {
         // Dead-session reconciliation now runs in `Poller::start`
         // (`reconcile_dead_sessions`) so every host of the poller — GUI and
         // the headless daemon alike — gets it, not just this startup task.
-        let task = Self::place_traffic_lights(&app);
+        let traffic_lights = Self::place_traffic_lights(&app);
+        let task = if app.config.gui.view == ninox_core::config::GuiView::Agent {
+            app.fleet_nav.tree_collapsed = false;
+            Task::batch([traffic_lights, Self::agent_enter(&mut app)])
+        } else {
+            traffic_lights
+        };
         (app, task)
     }
 
@@ -1777,9 +1898,13 @@ impl App {
         let from = Self::location(state);
         let records = !is_automatic(&message) && !matches!(message, Message::NavBack | Message::NavForward);
         state.nav_auto = false;
+        let swarm_layout = Self::swarm_session_layout(state);
         let task = Self::apply(state, message);
         if std::mem::discriminant(&state.view) != before {
             state.ghost.confirm = None;
+        }
+        if Self::swarm_session_layout(state) != swarm_layout {
+            Self::sync_ptys(state);
         }
         if records && !state.nav_auto && !from.same_place(&Self::location(state)) {
             state.nav.push(from);
@@ -1846,6 +1971,8 @@ impl App {
             View::SessionDetail { session_id, panel } => {
                 let task = Self::apply(state, Message::NavigateSession(session_id));
                 let switch = Self::apply(state, Message::SwitchDetailPanel(panel));
+                // History navigation restores the page, not keyboard focus.
+                Self::set_terminal_focus(state, false);
                 Task::batch([task, switch])
             }
             View::Board { scope } => Self::apply(state, Message::NavigateBoard { scope }),
@@ -1967,6 +2094,21 @@ impl App {
                 f(&mut state.config)
             }
         }
+    }
+
+    fn add_spawn_workspace(state: &mut App, input: &str) {
+        let result = Self::persist_config(state, "spawn workspaces", |c| {
+            let root = c.resolved_orchestrator_root();
+            c.spawn.add_workspace(input, &root).map_err(|e| format!("{e:#}"))
+        });
+        match result {
+            Ok(_) => {
+                state.settings.workspace_draft.clear();
+                state.settings.workspace_error = None;
+            }
+            Err(e) => state.settings.workspace_error = Some(e),
+        }
+        state.settings.refresh_workspace_issues(&state.config);
     }
 
     /// Spawn `argv` as the embedded `machine add` subprocess, wired to a
@@ -2122,13 +2264,30 @@ impl App {
         state.session_activity.insert(session_id.to_string(), mine);
     }
 
+    fn refresh_grants(state: &mut App) {
+        let now = ninox_core::prompt_anchor::now_secs();
+        let scope = ninox_core::grants_view::GrantScope::All;
+        state.grants = ninox_core::grants_view::grant_rows(&state.engine.store, &scope, now).unwrap_or_default();
+        state.grant_detail = state
+            .grant_open
+            .as_deref()
+            .and_then(|id| ninox_core::grants_view::grant_detail(&state.engine.store, id, &scope, now).ok().flatten());
+    }
+
+    /// Revokes `id` as the orchestrator that forwarded it.
+    fn revoke_grant(state: &mut App, id: &str) {
+        let result = state
+            .engine
+            .store
+            .get_grant(id)
+            .and_then(|g| g.ok_or_else(|| anyhow::anyhow!("no grant {id}")))
+            .and_then(|g| ninox_core::grants::revoke_grant(&state.engine.store, &g.orchestrator_id, id));
+        state.grant_error = result.err().map(|e| format!("could not revoke: {e:#}"));
+    }
+
     /// Resize every terminal to the current layout and sync the backing panes.
     fn reflow(state: &mut App) {
-        for (sid, cols, rows) in Self::resize_terminals(state) {
-            if let Some(client) = state.clients.get(&sid) {
-                client.resize(cols, rows);
-            }
-        }
+        Self::sync_ptys(state);
     }
 
     /// Drops a session `Engine::execute_delete` removed from every
@@ -2155,10 +2314,11 @@ impl App {
             state.fleet_message_draft = None;
         }
         state.orchestrators.retain(|o| o.id != id);
-        state.sidebar.expanded_orchestrators.remove(id);
+        state.sidebar.collapsed_orchestrators.remove(id);
         state.sessions.remove(id);
         state.transcripts.remove(id);
         state.terminals.remove(id);
+        state.measured_grids.remove(id);
         state.clients.remove(id);
         state.diffs.remove(id);
         state.plan_docs.remove(id);
@@ -2219,6 +2379,7 @@ impl App {
     /// and a panel this session actually offers.
     fn enter_session_page(state: &mut App, session_id: &str, panel: DetailPanel) {
         let is_orchestrator = state.orchestrators.iter().any(|o| o.id == session_id);
+        let panel = if state.config.gui.view == ninox_core::config::GuiView::Agent { DetailPanel::Terminal } else { panel };
         state.view = View::SessionDetail {
             session_id: session_id.to_string(),
             panel: crate::components::session_detail::effective_panel(panel, is_orchestrator),
@@ -2228,6 +2389,64 @@ impl App {
         state.session_more_open = false;
         state.session_more_hover = false;
         state.session_confirm = None;
+        state.grant_error = None;
+        Self::refresh_grants(state);
+    }
+
+    /// The session the Agents tab opens when nothing is selected: the first
+    /// worker that needs the user, else the most recently active live
+    /// session, else the most recently active one at all.
+    pub(crate) fn agent_default_session(state: &App) -> Option<SessionId> {
+        use ninox_overview::status::{classify_member, MemberStatus};
+        let orchestrator_ids: std::collections::HashSet<&str> = state.orchestrators.iter().map(|o| o.id.as_str()).collect();
+        let mut candidates: Vec<&Session> = state
+            .sessions
+            .values()
+            .filter(|s| opens_session_page(state, &s.id))
+            .collect();
+        candidates.sort_by(|a, b| a.id.cmp(&b.id));
+        let needs_you = candidates
+            .iter()
+            .filter(|s| !orchestrator_ids.contains(s.id.as_str()) && classify_member(s, false) == MemberStatus::NeedsYou)
+            .min_by_key(|s| s.started_at);
+        if let Some(s) = needs_you {
+            return Some(s.id.clone());
+        }
+        let recency = |s: &&&Session| s.activity_since.unwrap_or(s.started_at).max(s.started_at);
+        let live = |s: &&&Session| !matches!(s.status, SessionStatus::Terminated | SessionStatus::Done);
+        candidates
+            .iter()
+            .filter(live)
+            .max_by_key(recency)
+            .or_else(|| candidates.iter().max_by_key(recency))
+            .map(|s| s.id.clone())
+    }
+
+    /// Agents tab with nothing selected: open the default session.
+    fn agent_enter(state: &mut App) -> Task<Message> {
+        match Self::agent_default_session(state) {
+            Some(id) => Self::apply(state, Message::NavigateSession(id)),
+            None => Task::none(),
+        }
+    }
+
+    /// `[gui] view` changed under a running app (Settings, or `ninox config`).
+    fn view_mode_changed(state: &mut App) -> Task<Message> {
+        state.fleet_nav.open = None;
+        state.fleet_nav.selected = None;
+        state.fleet_nav.selected_island = None;
+        state.ghost.selected = None;
+        if state.config.gui.view == ninox_core::config::GuiView::Agent {
+            state.fleet_nav.tree_collapsed = false;
+            if let View::SessionDetail { panel, .. } = &mut state.view {
+                *panel = DetailPanel::Terminal;
+            }
+        }
+        Self::reflow(state);
+        if matches!(state.view, View::Fleet) && state.config.gui.view == ninox_core::config::GuiView::Agent {
+            return Self::agent_enter(state);
+        }
+        Task::none()
     }
 
     /// The open session shows an ACP transcript: there's no pty to type into.
@@ -2505,6 +2724,22 @@ impl App {
         })
     }
 
+    /// `resize_terminals`, then tells each pty whose size it changed. A
+    /// drag preview calls `resize_terminals` alone; what it leaves pending
+    /// goes out here on the next commit.
+    fn sync_ptys(state: &mut Self) {
+        for (sid, cols, rows) in Self::resize_terminals(state) {
+            if let Some(client) = state.clients.get(&sid) {
+                client.resize(cols, rows);
+            }
+            if let Some(term) = state.terminals.get_mut(&sid) {
+                term.mark_sent(cols, rows);
+            }
+        }
+    }
+
+    /// Applies the layout to every terminal's grid and returns the sessions
+    /// whose pty has not been told the new size yet (`sync_ptys` sends it).
     fn resize_terminals(state: &mut Self) -> Vec<(SessionId, u16, u16)> {
         use crate::components::session_detail::{TERM_CHROME_H, TERM_CHROME_W};
 
@@ -2520,6 +2755,9 @@ impl App {
             crate::components::shell::tree::EXPANDED_WIDTH
         };
         let info_w    = state.info_width + 5.0; // +5 for drag handle
+        // Estimate only: the terminal canvas reports its real bounds
+        // (`Message::TerminalBounds`) and the grid follows them.
+        let (rail_w, pinned_h) = Self::swarm_session_layout(state);
 
         // Background sizing: what any session shows once Split (the default
         // panel) is active — this is also the authoritative size recorded on
@@ -2528,7 +2766,7 @@ impl App {
         // chrome that sits around the terminal `Canvas` in both the
         // `Terminal` and `Split` panels — see their doc comment in
         // `session_detail.rs` for the pixel-by-pixel derivation.
-        let bg_cols = ((state.window_width - sidebar_w - info_w - TERM_CHROME_W).max(200.0) / cell_w) as u16;
+        let bg_cols = ((state.window_width - sidebar_w - info_w - rail_w - TERM_CHROME_W).max(200.0) / cell_w) as u16;
         // Optional shell rows that push the session page down.
         let extra_h = if state.config_warning.is_some() { crate::components::config_banner::BANNER_HEIGHT } else { 0.0 }
             + if crate::components::config_banner::server_banner_shown(state) {
@@ -2541,7 +2779,15 @@ impl App {
             } else {
                 0.0
             };
-        let bg_rows = ((state.window_height - TERM_CHROME_H - extra_h).max(100.0) / cell_h) as u16;
+        let agent = state.config.gui.view == ninox_core::config::GuiView::Agent;
+        // The Agents view drops the session header, so its terminal gets that height back.
+        let chrome_h = if agent { TERM_CHROME_H - crate::components::session_detail::HEADER_H } else { TERM_CHROME_H };
+        let bg_rows = ((state.window_height - chrome_h - extra_h - pinned_h).max(100.0) / cell_h) as u16;
+        let bg_cols = if agent {
+            ((state.window_width - sidebar_w - rail_w - TERM_CHROME_W).max(200.0) / cell_w) as u16
+        } else {
+            bg_cols
+        };
         state.terminal_cols = bg_cols;
         state.terminal_rows = bg_rows;
 
@@ -2565,7 +2811,7 @@ impl App {
                 Some((session_id.clone(), bg_cols, bg_rows))
             }
             View::SessionDetail { session_id, .. } => {
-                let cols = ((state.window_width - sidebar_w - TERM_CHROME_W).max(200.0) / cell_w) as u16;
+                let cols = ((state.window_width - sidebar_w - rail_w - TERM_CHROME_W).max(200.0) / cell_w) as u16;
                 Some((session_id.clone(), cols, bg_rows))
             }
             _ => None,
@@ -2580,16 +2826,29 @@ impl App {
             .filter(|sid| sid.as_str() != crate::components::remotes::MACHINE_ADD_SESSION_ID)
             .cloned()
             .collect();
-        let mut resized = Vec::with_capacity(session_ids.len());
+        state.measured_grids.retain(|sid, _| state.terminals.contains_key(sid));
+        state.terminal_estimates.retain(|sid, _| state.terminals.contains_key(sid));
+        let mut resized = Vec::new();
         for sid in session_ids {
-            let (cols, rows) = match &active {
+            let estimate = match &active {
                 Some((active_id, cols, rows)) if active_id == &sid => (*cols, *rows),
                 _ => (bg_cols, bg_rows),
             };
+            state.terminal_estimates.insert(sid.clone(), estimate);
+            let desired = desired_grid(&mut state.measured_grids, &sid, estimate);
             if let Some(term) = state.terminals.get_mut(&sid) {
-                term.resize(cols, rows);
+                // Against what this view last asked for and sent, not the
+                // live grid: a size notice from another client sharing the
+                // pane moves the grid, and answering it here would start a
+                // resize ping-pong. `reclaim_pane` is the one deliberate way
+                // back.
+                if term.wanted() != desired {
+                    term.resize(desired.0, desired.1);
+                }
+                if term.sent() != desired {
+                    resized.push((sid, desired.0, desired.1));
+                }
             }
-            resized.push((sid, cols, rows));
         }
         resized
     }
@@ -3023,8 +3282,19 @@ impl App {
             }
 
             Message::NavigateFleet => {
+                let agent = state.config.gui.view == ninox_core::config::GuiView::Agent;
+                if agent && matches!(state.view, View::SessionDetail { .. }) {
+                    state.global_search.dismiss();
+                    return Task::none();
+                }
                 state.global_search.dismiss();
                 state.view = View::Fleet;
+                state.swarm.fleet_open = false;
+                if Self::swarm_mounted(state) {
+                    state.swarm.pinned = None;
+                    state.swarm.still = state.reduce_motion;
+                    state.swarm.refresh(&state.engine.store, now_ms_i64());
+                }
                 state.fleet_nav.open = None;
                 state.fleet_nav.selected = None;
                 state.fleet_nav.selected_island = None;
@@ -3033,6 +3303,9 @@ impl App {
                 state.ghost.confirm = None;
                 state.clients.clear();
                 state.attach.clear();
+                if agent {
+                    return Self::agent_enter(state);
+                }
                 Task::none()
             }
             Message::NavigatePlans => {
@@ -3259,6 +3532,94 @@ impl App {
                 Self::refresh_remotes(state);
                 Task::none()
             }
+            Message::SwarmOpenSession(id) => {
+                if crate::components::swarm::SwarmState::read_only() {
+                    state.swarm.note = Some("Read-only mirror: open this session in the real app.".to_string());
+                    return Task::none();
+                }
+                state.swarm.note = None;
+                Self::apply(state, Message::NavigateSession(id))
+            }
+            Message::SwarmOpenEntry(id) => {
+                if crate::components::swarm::SwarmState::read_only() {
+                    state.swarm.note = Some("Read-only mirror: open this session in the real app.".to_string());
+                    return Task::none();
+                }
+                let entry = state.swarm.snapshot.as_ref().and_then(|s| {
+                    let r = &s.rail;
+                    [&r.needs_decision, &r.issues, &r.completed, &r.decisions_made].into_iter().flatten().find(|e| e.id == id).cloned()
+                });
+                let Some(entry) = entry else { return Task::none() };
+                let session = entry.session_id.clone();
+                state.swarm.pinned = Some(entry);
+                Self::apply(state, Message::NavigateSession(session))
+            }
+            Message::SwarmSend { session_id, text } => {
+                let store = state.engine.store.clone();
+                let sessions_dir = ninox_core::config::AppConfig::sessions_dir();
+                let mechanism = state.config.send_mechanism();
+                Task::future(async move {
+                    let (from, sender_pane) = ninox_core::messaging::resolve_interactive_sender(&store).await;
+                    if let Err(e) = ninox_core::messaging::deliver_message(
+                        &store, &sessions_dir, &session_id, &text, mechanism, Some(&from), sender_pane.as_ref(),
+                        ninox_core::types::MessageKind::Freeform,
+                    ).await {
+                        tracing::error!("swarm action to {session_id}: {e}");
+                    }
+                    Message::Noop
+                })
+            }
+            Message::SwarmUnpin => {
+                state.swarm.pinned = None;
+                Task::none()
+            }
+            Message::SwarmOpenThread { a, b } => {
+                let (a, b) = {
+                    let (x, y) = ninox_core::store::pair_key(&a, &b);
+                    (x.to_string(), y.to_string())
+                };
+                let messages = state.engine.store.thread_messages(&a, &b).unwrap_or_default();
+                state.swarm.drawer = Some(crate::components::swarm_rail::Drawer { a_id: a, b_id: b, messages, draft: String::new(), sent: Vec::new() });
+                Task::none()
+            }
+            Message::SwarmCloseDrawer => {
+                state.swarm.drawer = None;
+                Task::none()
+            }
+            Message::SwarmDrawerDraft(text) => {
+                if let Some(d) = &mut state.swarm.drawer {
+                    d.draft = text;
+                }
+                Task::none()
+            }
+            Message::SwarmInterject => {
+                let Some(d) = &mut state.swarm.drawer else { return Task::none() };
+                let text = std::mem::take(&mut d.draft);
+                if text.trim().is_empty() {
+                    return Task::none();
+                }
+                d.sent.push(text.clone());
+                let targets = [d.a_id.clone(), d.b_id.clone()];
+                let store = state.engine.store.clone();
+                let sessions_dir = ninox_core::config::AppConfig::sessions_dir();
+                let mechanism = state.config.send_mechanism();
+                Task::future(async move {
+                    let (from, sender_pane) = ninox_core::messaging::resolve_interactive_sender(&store).await;
+                    for id in targets {
+                        if let Err(e) = ninox_core::messaging::deliver_message(
+                            &store, &sessions_dir, &id, &text, mechanism, Some(&from), sender_pane.as_ref(),
+                            ninox_core::types::MessageKind::Freeform,
+                        ).await {
+                            tracing::error!("interject to {id}: {e}");
+                        }
+                    }
+                    Message::Noop
+                })
+            }
+            Message::SwarmTick => {
+                state.swarm.tick();
+                Task::none()
+            }
             Message::NavigateIdle => {
                 state.global_search.dismiss();
                 state.view = View::Idle;
@@ -3412,12 +3773,7 @@ impl App {
                 state.fleet_nav.toggle_tree();
                 // The rail's width changed, so reflow terminals and sync the
                 // backing panes (same as a completed resize drag).
-                let resized = Self::resize_terminals(state);
-                for (sid, cols, rows) in resized {
-                    if let Some(client) = state.clients.get(&sid) {
-                        client.resize(cols, rows);
-                    }
-                }
+                Self::sync_ptys(state);
                 Task::none()
             }
             Message::FleetSelectIsland(key) => {
@@ -3441,14 +3797,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::FleetOpenIsland(key) => {
-                state.ghost.selected = None;
-                state.ghost.confirm = None;
-                state.view = View::Fleet;
-                let islands = build_fleet_islands(state);
-                state.fleet_nav.open_island(key, &islands);
-                Task::none()
-            }
             Message::FleetCloseIsland => {
                 state.ghost.selected = None;
                 state.ghost.confirm = None;
@@ -3460,6 +3808,9 @@ impl App {
                 Task::none()
             }
             Message::FleetOpenNode(id) => {
+                if state.config.gui.view == ninox_core::config::GuiView::Swarm {
+                    state.swarm.fleet_open = true;
+                }
                 state.ghost.selected = None;
                 state.ghost.confirm = None;
                 state.global_search.dismiss();
@@ -3772,9 +4123,10 @@ impl App {
                 if search.open && !search.hover_field && !search.hover_dropdown {
                     search.dismiss();
                 }
+                let just_navigated = state.nav_focus_at.take().is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(100));
                 if state.terminal_click_marker {
                     state.terminal_click_marker = false;
-                } else {
+                } else if !just_navigated {
                     Self::set_terminal_focus(state, false);
                 }
                 if state.session_more_open && !state.session_more_hover {
@@ -3867,7 +4219,7 @@ impl App {
             }
 
             Message::NavigateSession(id) => {
-                // The prompt-agent singleton (MLOPS-5415) has no session
+                // The prompt-agent singleton has no session
                 // page or terminal of its own — a richer reply drawer is
                 // designed (PromptReply.dc.html) but pending user review,
                 // not built yet. Guarded here, the single choke point every
@@ -3876,17 +4228,36 @@ impl App {
                 if !opens_session_page(state, &id) {
                     return Task::none();
                 }
+                // Re-selecting the session already on screen keeps its live
+                // terminal: only bring the terminal forward and focus it.
+                let shown = match &state.view {
+                    View::SessionDetail { session_id, panel } if session_id == &id => Some(panel.shows_terminal()),
+                    _ => None,
+                };
+                if let Some(shows_terminal) = shown {
+                    if state.clients.contains_key(&id) || state.attach.contains_key(&id) {
+                        state.global_search.dismiss();
+                        let switch = if shows_terminal {
+                            Task::none()
+                        } else {
+                            Self::apply(state, Message::SwitchDetailPanel(DetailPanel::Terminal))
+                        };
+                        Self::set_terminal_focus(state, true);
+                        state.nav_focus_at = Some(std::time::Instant::now());
+                        return switch;
+                    }
+                }
                 state.global_search.dismiss();
                 // Selecting an orchestrator auto-expands its workers in the
                 // sidebar tree; selecting one of its workers keeps it open.
                 if state.orchestrators.iter().any(|o| o.id == id) {
-                    state.sidebar.expanded_orchestrators.insert(id.clone());
+                    state.sidebar.collapsed_orchestrators.remove(&id);
                 } else if let Some(orch_id) = state
                     .sessions
                     .get(&id)
                     .and_then(|w| w.orchestrator_id.clone())
                 {
-                    state.sidebar.expanded_orchestrators.insert(orch_id);
+                    state.sidebar.collapsed_orchestrators.remove(&orch_id);
                 }
                 Self::enter_session_page(state, &id, state.worker_panel);
                 Self::load_session_activity(state, &id);
@@ -3902,7 +4273,9 @@ impl App {
                 state.terminals.remove(&id);
                 state.attach.remove(&id);
                 Self::resize_terminals(state);
-                if matches!(state.worker_panel, DetailPanel::Split | DetailPanel::Info) {
+                if state.config.gui.view != ninox_core::config::GuiView::Agent
+                    && matches!(state.worker_panel, DetailPanel::Split | DetailPanel::Info)
+                {
                     Self::ensure_comment_editors(state, &id);
                 }
 
@@ -3911,6 +4284,10 @@ impl App {
                 let diff_task = Task::batch([Self::ensure_diff(state, &id), Self::ensure_workspace_facts(state, &id)]);
 
                 let attach_task = Self::begin_attach(state, &id, 0);
+                if matches!(&state.view, View::SessionDetail { panel, .. } if panel.shows_terminal()) {
+                    Self::set_terminal_focus(state, true);
+                    state.nav_focus_at = Some(std::time::Instant::now());
+                }
                 Task::batch(vec![diff_task, attach_task])
             }
 
@@ -3953,12 +4330,7 @@ impl App {
                         // The client was spawned at the background size; the
                         // active panel may want a different one — reflow and
                         // push the real size to the client PTY.
-                        let resized = Self::resize_terminals(state);
-                        if let Some((_, c, r)) = resized.iter().find(|(sid, ..)| sid == &session_id) {
-                            if let Some(client) = state.clients.get(&session_id) {
-                                client.resize(*c, *r);
-                            }
-                        }
+                        Self::sync_ptys(state);
                         let budget = crate::attach::budget(Self::is_remote(state, &session_id));
                         Task::future(async move {
                             tokio::time::sleep(budget).await;
@@ -4046,8 +4418,8 @@ impl App {
             }
 
             Message::SelectOrchestrator(id) => {
-                if !state.sidebar.expanded_orchestrators.remove(&id) {
-                    state.sidebar.expanded_orchestrators.insert(id);
+                if !state.sidebar.collapsed_orchestrators.remove(&id) {
+                    state.sidebar.collapsed_orchestrators.insert(id);
                 }
                 Task::none()
             }
@@ -4058,7 +4430,10 @@ impl App {
                 let choices = ninox_ui_shared::spawn_form::brain_choices(&state.config);
                 let brain_reads: Vec<String> = choices.iter().filter(|c| c.selected).map(|c| c.name.clone()).collect();
                 let brain_write = ninox_ui_shared::spawn_form::reconcile_write(&choices, &brain_reads, "default");
-                let mut form = SpawnForm { brain_reads, brain_write, ..SpawnForm::default() };
+                let choices = ninox_core::spawn_workspaces::choices(
+                    &state.config, state.sessions.values(), ninox_core::spawn_workspaces::RECENT_LIMIT,
+                );
+                let mut form = SpawnForm { brain_reads, brain_write, choices, ..SpawnForm::default() };
                 form.sync_to_resolved(&state.config);
                 let task = Self::ensure_models(state, &form.harness);
                 state.spawn_modal = Some(form);
@@ -4073,7 +4448,7 @@ impl App {
 
             Message::SpawnFormKind(kind) => {
                 let Some(f) = &mut state.spawn_modal else { return Task::none() };
-                f.kind = kind;
+                f.set_kind(kind);
                 f.error = None;
                 f.sync_to_resolved(&state.config);
                 let harness = f.harness.clone();
@@ -4081,7 +4456,7 @@ impl App {
             }
 
             Message::SpawnFormWorkspace(v) => {
-                if let Some(f) = &mut state.spawn_modal { f.workspace = v; f.error = None; }
+                if let Some(f) = &mut state.spawn_modal { f.set_workspace(v); f.error = None; }
                 Task::none()
             }
 
@@ -4093,7 +4468,7 @@ impl App {
 
             Message::SpawnFormBrowsed(path) => {
                 if let (Some(f), Some(path)) = (&mut state.spawn_modal, path) {
-                    f.workspace = path;
+                    f.set_workspace(path);
                     f.error = None;
                 }
                 Task::none()
@@ -4896,6 +5271,18 @@ impl App {
                 }
             }
 
+            Message::GrantToggle(id) => {
+                state.grant_open = if state.grant_open.as_deref() == Some(id.as_str()) { None } else { Some(id) };
+                Self::refresh_grants(state);
+                Task::none()
+            }
+
+            Message::GrantRevoke(id) => {
+                Self::revoke_grant(state, &id);
+                Self::refresh_grants(state);
+                Task::none()
+            }
+
             Message::SwitchDetailPanel(new_panel) => {
                 state.session_more_open = false;
                 state.session_confirm = None;
@@ -4911,16 +5298,17 @@ impl App {
                 };
                 // Entering/leaving Split changes how much width the terminal
                 // canvas actually has, so the grid must be reflowed to match.
-                let resized = Self::resize_terminals(state);
-                for (sid, cols, rows) in resized {
-                    if let Some(client) = state.clients.get(&sid) {
-                        client.resize(cols, rows);
-                    }
-                }
+                Self::sync_ptys(state);
                 match (new_panel, session_id) {
                     (DetailPanel::Diff, Some(sid)) => Self::ensure_diff(state, &sid),
                     (DetailPanel::Plan, Some(sid)) => Self::ensure_plan(state, &sid),
+                    (DetailPanel::Grants, Some(_)) => {
+                        state.grant_error = None;
+                        Self::refresh_grants(state);
+                        Task::none()
+                    }
                     (DetailPanel::Split, Some(sid)) => {
+                        Self::refresh_grants(state);
                         Self::ensure_comment_editors(state, &sid);
                         Self::load_session_activity(state, &sid);
                         Self::ensure_workspace_facts(state, &sid)
@@ -5216,6 +5604,13 @@ impl App {
                         if let Some(ui) = state.reset_flow.take() {
                             ui.cancel();
                         }
+                    }
+                    return Task::none();
+                }
+
+                if let Some(modal) = &state.archive_modal {
+                    if matches!(key, iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)) && !modal.running {
+                        state.archive_modal = None;
                     }
                     return Task::none();
                 }
@@ -5620,11 +6015,7 @@ impl App {
                                 state.window_height *= ratio;
                                 state.zoom = z;
                                 Self::persist_config(state, "zoom", |c| c.zoom = z);
-                                for (sid, cols, rows) in Self::resize_terminals(state) {
-                                    if let Some(client) = state.clients.get(&sid) {
-                                        client.resize(cols, rows);
-                                    }
-                                }
+                                Self::sync_ptys(state);
                                 return Self::place_traffic_lights(state);
                             }
                             return Task::none();
@@ -5695,6 +6086,24 @@ impl App {
                 Task::none()
             }
 
+            Message::TerminalBounds { session_id, cols, rows } => {
+                if session_id == crate::components::remotes::MACHINE_ADD_SESSION_ID {
+                    return Task::none();
+                }
+                if let Some(term) = state.terminals.get_mut(&session_id) {
+                    let estimate = state.terminal_estimates.get(&session_id).copied();
+                    state.measured_grids.insert(session_id.clone(), MeasuredGrid { grid: (cols, rows), estimate });
+                    if term.grid_size() != (cols, rows) {
+                        term.resize(cols, rows);
+                        if let Some(client) = state.clients.get(&session_id) {
+                            client.resize(cols, rows);
+                        }
+                        term.mark_sent(cols, rows);
+                    }
+                }
+                Task::none()
+            }
+
             Message::WindowResized(size) => {
                 // iced_winit converts Resized to logical pixels before emitting,
                 // so size.width/height are already in logical (device-independent) pixels.
@@ -5703,12 +6112,7 @@ impl App {
 
                 // Keep the authoritative terminal size up to date so new sessions
                 // spawned after this resize use the correct dimensions.
-                let resized = Self::resize_terminals(state);
-                for (sid, cols, rows) in resized {
-                    if let Some(client) = state.clients.get(&sid) {
-                        client.resize(cols, rows);
-                    }
-                }
+                Self::sync_ptys(state);
                 // Again once a full-screen exit has finished animating: AppKit
                 // re-tiles the title bar after the resize that started it.
                 let settle = Task::perform(tokio::time::sleep(std::time::Duration::from_millis(700)), |()| Message::WindowFocused);
@@ -5770,12 +6174,7 @@ impl App {
                     // persisted (there's no standing per-drag-target
                     // persistence left now that the sidebar's own drag-resize
                     // is gone with the old shell).
-                    let resized = Self::resize_terminals(state);
-                    for (sid, cols, rows) in resized {
-                        if let Some(client) = state.clients.get(&sid) {
-                            client.resize(cols, rows);
-                        }
-                    }
+                    Self::sync_ptys(state);
                 }
                 Task::none()
             }
@@ -5809,12 +6208,23 @@ impl App {
                 if matches!(state.view, View::Remotes) {
                     Self::refresh_remotes(state);
                 }
+                if Self::swarm_active(state) {
+                    state.swarm.still = state.reduce_motion;
+                    state.swarm.refresh(&state.engine.store, now_ms_i64());
+                }
                 // Not gated on the view: the nav badge counts idle workers.
                 Self::refresh_idle(state);
                 let mut facts_task = Task::none();
                 if let View::SessionDetail { session_id, panel } = &state.view {
-                    let (sid, split) = (session_id.clone(), *panel == DetailPanel::Split);
+                    let (sid, split, shows_grants) = (
+                        session_id.clone(),
+                        *panel == DetailPanel::Split,
+                        matches!(*panel, DetailPanel::Grants | DetailPanel::Split),
+                    );
                     Self::load_session_activity(state, &sid);
+                    if shows_grants {
+                        Self::refresh_grants(state);
+                    }
                     // Git shell-outs: every 5th tick (15s) is fresh enough
                     // to follow the agent's commits.
                     state.poll_tick = state.poll_tick.wrapping_add(1);
@@ -5822,7 +6232,16 @@ impl App {
                         facts_task = Self::ensure_workspace_facts(state, &sid);
                     }
                 }
-                let queue_view = ninox_ui_shared::session_queue::queue_view(&state.engine.store, &AppConfig::load_or_default());
+                let config = AppConfig::load_or_default();
+                let view_changed = config.gui != state.config.gui;
+                if view_changed {
+                    state.config.gui = config.gui.clone();
+                }
+                let queue_view = if state.show_archived {
+                    ninox_ui_shared::session_queue::archived_view(&state.engine.store, &config)
+                } else {
+                    ninox_ui_shared::session_queue::queue_view(&state.engine.store, &config)
+                };
                 let (db_sessions, positions, limits) = match queue_view {
                     Ok(v) => (v.sessions, v.positions, v.limits),
                     Err(e) => {
@@ -5832,7 +6251,15 @@ impl App {
                 };
                 state.queue_positions = positions;
                 state.limits_headline = ninox_ui_shared::session_queue::limits_headline(&limits);
-                let db_orchestrators = state.engine.store.list_orchestrators().unwrap_or_default();
+                let archived: HashMap<String, i64> = state.engine.store.archived_orchestrators().unwrap_or_default().into_iter().collect();
+                state.archived_count = archived.len();
+                let mode = state.show_archived;
+                let tree = state.engine.store.archived_tree_ids().unwrap_or_default();
+                let db_orchestrators: Vec<_> = state.engine.store.list_orchestrators().unwrap_or_default()
+                    .into_iter()
+                    .filter(|o| tree.contains(&o.id) == mode)
+                    .collect();
+                state.orchestrators.retain(|o| tree.contains(&o.id) == mode);
 
                 for o in db_orchestrators {
                     if !state.orchestrators.iter().any(|existing| existing.id == o.id) {
@@ -5885,6 +6312,15 @@ impl App {
                 // statuses, and only in the live → terminal direction, so
                 // this can never fight the app's own in-flight updates or
                 // resurrect a session the app just respawned.
+                state.archived_info = if mode {
+                    archived.iter().map(|(id, at)| {
+                        let workers = db_sessions.iter().filter(|s| s.orchestrator_id.as_deref() == Some(id.as_str()) && s.id != *id).count();
+                        let summary = db_sessions.iter().find(|s| s.id == *id).and_then(|s| s.summary.clone());
+                        (id.clone(), ArchivedInfo { archived_at: *at, workers, summary })
+                    }).collect()
+                } else {
+                    HashMap::new()
+                };
                 let changed = sync_db_sessions(&mut state.sessions, db_sessions);
                 if changed > 0 {
                     tracing::debug!(changed, "poll sessions: adopted store changes");
@@ -5900,6 +6336,7 @@ impl App {
                     state.ci_status.insert(ci.pr_id, ci);
                 }
                 state.session_prs = ninox_core::session_prs::for_sessions(&state.engine.store, state.sessions.values());
+                state.session_tasks = state.engine.store.all_session_tasks().unwrap_or_default();
                 state.github_budget = state.engine.store.get_github_budget().ok().flatten();
                 state.store_poll_tick = state.store_poll_tick.wrapping_add(1);
                 if state.store_poll_tick.is_multiple_of(5) {
@@ -5917,8 +6354,7 @@ impl App {
                 // commits, so this is the "keeps updating" tick for it.
                 // Same idea for the Plan panel: no file-watcher exists in
                 // this codebase, so this 3s tick doubles as the plan doc's
-                // freshness bar too (see docs/superpowers/specs/2026-08-26-
-                // orchestrator-plan-tracking-design.md).
+                // freshness bar too.
                 let panel_task = match &state.view {
                     View::SessionDetail { session_id, panel: DetailPanel::Diff } => {
                         Self::ensure_diff(state, &session_id.clone())
@@ -5944,6 +6380,11 @@ impl App {
                 let due = state.workspaces_last_refresh
                     .is_none_or(|last| last.elapsed() >= WORKSPACES_REFRESH_INTERVAL);
                 let mut tasks = vec![panel_task, Self::poll_ninox_prompt(state), facts_task];
+                if view_changed {
+                    tasks.push(Self::view_mode_changed(state));
+                } else if matches!(state.view, View::Fleet) && state.config.gui.view == ninox_core::config::GuiView::Agent {
+                    tasks.push(Self::agent_enter(state));
+                }
                 if due {
                     state.workspaces_last_refresh = Some(Instant::now());
                     tasks.push(Self::workspaces_rows_task(state));
@@ -6081,6 +6522,47 @@ impl App {
                 Task::none()
             }
 
+            Message::SettingsWorkspaceDraft(v) => {
+                state.settings.workspace_draft = v;
+                state.settings.workspace_error = None;
+                Task::none()
+            }
+
+            Message::SettingsWorkspaceAdd => {
+                let input = state.settings.workspace_draft.clone();
+                Self::add_spawn_workspace(state, &input);
+                Task::none()
+            }
+
+            Message::SettingsWorkspaceBrowse => Task::future(async {
+                Message::SettingsWorkspaceBrowsed(
+                    tokio::task::spawn_blocking(ninox_ui_shared::spawn_util::choose_folder).await.ok().flatten(),
+                )
+            }),
+
+            Message::SettingsWorkspaceBrowsed(path) => {
+                if let Some(path) = path {
+                    Self::add_spawn_workspace(state, &path);
+                }
+                Task::none()
+            }
+
+            Message::SettingsWorkspaceRemove(stored) => {
+                Self::persist_config(state, "spawn workspaces", |c| c.spawn.remove_workspace(&stored));
+                state.settings.workspace_error = None;
+                state.settings.refresh_workspace_issues(&state.config);
+                Task::none()
+            }
+
+            Message::SettingsWorkspaceDefault(stored) => {
+                let result = Self::persist_config(state, "spawn workspaces", |c| {
+                    c.spawn.set_default_workspace(stored.as_deref()).map_err(|e| e.to_string())
+                });
+                state.settings.workspace_error = result.err();
+                state.settings.refresh_workspace_issues(&state.config);
+                Task::none()
+            }
+
             Message::SettingsSection(section) => {
                 state.settings.section = section;
                 Task::none()
@@ -6137,6 +6619,9 @@ impl App {
                     // Switching the harness clears its model; drop a half-typed custom id too.
                     state.settings.take_draft(&FieldId::OrchModel);
                     return Self::ensure_models(state, &state.config.orchestrator.harness.clone());
+                }
+                if id == FieldId::GuiView {
+                    return Self::view_mode_changed(state);
                 }
                 Task::none()
             }
@@ -7078,8 +7563,14 @@ impl App {
                 // attached a client or created a TerminalState, permanently
                 // stranding the panel at "Terminal connecting…".
                 let task = Self::apply(state, Message::NavigateSession(session_id));
+                let mut changed = false;
                 if let View::SessionDetail { panel, .. } = &mut state.view {
+                    changed = *panel != crate::components::session_detail::DetailPanel::Terminal;
                     *panel = crate::components::session_detail::DetailPanel::Terminal;
+                }
+                if changed {
+                    // The panel changed after NavigateSession sized the pty.
+                    Self::reflow(state);
                 }
                 task
             }
@@ -7285,6 +7776,105 @@ impl App {
                     state.delete_modal = None;
                 }
                 Task::none()
+            }
+
+            Message::ArchivedToggle => {
+                state.show_archived = !state.show_archived;
+                state.sessions.clear();
+                state.orchestrators.clear();
+                state.fleet_nav.close_island();
+                state.fleet_nav.selected = None;
+                state.fleet_nav.selected_island = None;
+                App::apply(state, Message::PollSessions)
+            }
+
+            Message::ArchiveOpen(id) => {
+                if state.archive_modal.is_some() {
+                    return Task::none();
+                }
+                let name = state.sessions.get(&id).map(|s| s.name.clone()).unwrap_or_else(|| id.clone());
+                state.archive_modal = Some(crate::components::archive_modal::ArchiveModal::new(id.clone(), name));
+                let engine = state.engine.clone();
+                Task::future(async move {
+                    let root = id.clone();
+                    let plan = tokio::task::spawn_blocking(move || engine.plan_archive(&id).map_err(|e| e.to_string()))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    Message::ArchivePlanned { id: root, plan }
+                })
+            }
+
+            Message::ArchivePlanned { id, plan } => {
+                if let Some(modal) = state.archive_modal.as_mut().filter(|m| m.id == id && m.plan.is_none()) {
+                    modal.plan = Some(plan);
+                }
+                Task::none()
+            }
+
+            Message::ArchiveConfirm => {
+                let Some(modal) = state.archive_modal.as_mut() else { return Task::none() };
+                if modal.running || modal.outcome.is_some() || modal.ready_plan().is_none() {
+                    return Task::none();
+                }
+                modal.running = true;
+                let (id, stop) = (modal.id.clone(), modal.stops());
+                let engine = state.engine.clone();
+                Task::future(async move {
+                    let now = now_ms_i64();
+                    Message::ArchiveDone(match engine.archive_orchestrator(&id, stop, now).await {
+                        Ok(stopped) if stopped.is_empty() => Ok(format!("Archived {id}.")),
+                        Ok(stopped) => Ok(format!("Stopped {} session(s) and archived {id}.", stopped.len())),
+                        Err(e) => Err(ninox_ui_shared::archive::describe_error(&e)),
+                    })
+                })
+            }
+
+            Message::ArchiveDone(result) => {
+                if let Some(modal) = state.archive_modal.as_mut() {
+                    modal.running = false;
+                    if result.is_ok() {
+                        let id = modal.id.clone();
+                        state.sessions.retain(|_, s| s.id != id && s.orchestrator_id.as_deref() != Some(id.as_str()));
+                        state.orchestrators.retain(|o| o.id != id);
+                    }
+                    modal.outcome = Some(result);
+                }
+                App::apply(state, Message::PollSessions)
+            }
+
+            Message::ArchiveClose => {
+                if !state.archive_modal.as_ref().is_some_and(|m| m.running) {
+                    state.archive_modal = None;
+                }
+                Task::none()
+            }
+
+            Message::ReviveOrchestrator(id) => {
+                let engine = state.engine.clone();
+                let config = state.config.clone();
+                Task::future(async move {
+                    use ninox_ui_shared::archive::ReviveOutcome;
+                    Message::ReviveDone(
+                        match ninox_ui_shared::archive::revive_orchestrator(engine, &id, &config, true, true).await {
+                            Ok(ReviveOutcome::Resumed(_)) => Ok(format!("Revived {id}; its conversation resumed. Its workers stay stopped.")),
+                            Ok(ReviveOutcome::Fresh(_)) => Ok(format!("Revived {id} on a fresh conversation. Its workers stay stopped.")),
+                            Ok(ReviveOutcome::Queued(msg)) => Ok(format!("{id} unarchived; {msg}")),
+                            Ok(ReviveOutcome::Unarchived) => Ok(format!("{id} unarchived.")),
+                            Err(e) => Err(format!("Revive {id}: {e}")),
+                        },
+                    )
+                })
+            }
+
+            Message::ReviveDone(result) => {
+                match result {
+                    Ok(msg) => tracing::info!("{msg}"),
+                    Err(e) => tracing::warn!("{e}"),
+                }
+                state.show_archived = false;
+                state.sessions.clear();
+                state.orchestrators.clear();
+                App::apply(state, Message::PollSessions)
             }
 
             Message::ReapFinishedOpen => {
@@ -7963,6 +8553,11 @@ impl App {
                 Task::none()
             }
 
+            Event::SessionTasks { session_id, tasks, .. } => {
+                state.session_tasks.insert(session_id, tasks);
+                Task::none()
+            }
+
             Event::MessagesDelivered { session_id, count } => {
                 let on_screen = matches!(&state.view,
                     View::SessionDetail { session_id: sid, .. } if sid == &session_id);
@@ -8066,8 +8661,7 @@ impl App {
 
     /// View — the v1 shell (nav/tree/detail-panel/bottom-bar) wrapping
     /// whichever tab (or session detail/settings) is active in its centre
-    /// column. Replaces the old sidebar+content chrome entirely — see
-    /// `docs/superpowers/plans/2026-10-27-v1-gui-shell.md`. The nav bar
+    /// column. Replaces the old sidebar+content chrome entirely. The nav bar
     /// (always rendered, regardless of tab or `sidebar_hidden`) carries the
     /// pending-user-requests badge — see `components::shell::nav::nav`.
     pub fn iced_view(state: &Self) -> Element<'_, Message> {
@@ -8090,7 +8684,8 @@ impl App {
         // both the main content and the session tree, rather than each
         // independently querying the store and rebuilding the island graph
         // — see `shell::shell`'s doc comment.
-        let fleet_islands_data = matches!(state.view, View::Fleet).then(|| build_fleet_islands(state));
+        let fleet_mode = state.config.gui.view == ninox_core::config::GuiView::Fleet || Self::swarm_fleet_open(state);
+        let fleet_islands_data = (fleet_mode && matches!(state.view, View::Fleet)).then(|| build_fleet_islands(state));
 
         // Likewise computed once (only when an island is actually open) and
         // threaded to both `fleet_focus` (the opened island's own cards)
@@ -8102,6 +8697,8 @@ impl App {
             .map(|island| crate::components::fleet_focus::nodes_for_island(state, island).1);
 
         let main: Element<Message> = match &state.view {
+            View::Fleet if Self::swarm_mounted(state) => crate::components::swarm::swarm_view(state),
+            View::Fleet if !fleet_mode => crate::components::agent_view::first_tab_placeholder(state),
             View::Fleet => match &state.fleet_nav.open {
                 Some(key) => fleet_focus(
                     state,
@@ -8112,6 +8709,14 @@ impl App {
                 None => fleet_islands(state, fleet_islands_data.as_deref().unwrap_or_default()),
             },
             View::Board { scope } => fleet_board(state, scope.as_ref()),
+            View::SessionDetail { session_id, panel } if Self::swarm_active(state) && state.swarm.snapshot.is_some() => {
+                let mut left = iced::widget::column![].spacing(8).width(iced::Length::Fill).height(iced::Length::Fill);
+                if let Some(entry) = &state.swarm.pinned {
+                    left = left.push(crate::components::swarm_rail::pinned_bar(state, entry));
+                }
+                left = left.push(session_detail(state, session_id, panel));
+                iced::widget::row![left, crate::components::swarm_rail::rail(state)].height(iced::Length::Fill).into()
+            }
             View::SessionDetail { session_id, panel } => session_detail(state, session_id, panel),
             View::Plans => crate::components::ghost_plans::plans_view(state),
             View::Brain => brain_panel(state),
@@ -8137,6 +8742,8 @@ impl App {
             iced::widget::stack![base, crate::components::reset_from_plan_modal::reset_from_plan_modal(ui)].into()
         } else if let Some(modal) = &state.restore_modal {
             iced::widget::stack![base, crate::components::restore_modal::restore_modal(modal)].into()
+        } else if let Some(modal) = &state.archive_modal {
+            iced::widget::stack![base, crate::components::archive_modal::archive_modal(modal)].into()
         } else if let Some(modal) = &state.reap_modal {
             iced::widget::stack![base, crate::components::reap_modal::reap_modal(modal)].into()
         } else if let Some(modal) = &state.delete_modal {
@@ -8388,7 +8995,41 @@ impl App {
         if Self::wants_thinking_tick(state) {
             subs.push(iced::time::every(crate::motion::TICK).map(|_| Message::ThinkingTick));
         }
+        if Self::swarm_mounted(state) && !state.reduce_motion {
+            subs.push(iced::time::every(std::time::Duration::from_secs_f32(crate::components::swarm::FRAME_SECS)).map(|_| Message::SwarmTick));
+        }
         Subscription::batch(subs)
+    }
+
+    /// `Open in Fleet` from the Swarm view: the fleet islands show in place of the map until the first tab is pressed.
+    fn swarm_fleet_open(state: &App) -> bool {
+        state.config.gui.view == ninox_core::config::GuiView::Swarm && state.swarm.fleet_open
+    }
+
+    /// Width and pinned-bar height the Swarm view adds around a session
+    /// opened from the map (the layout in `view()`'s `View::SessionDetail`
+    /// swarm arm); `(0, 0)` anywhere else. Estimate only: the terminal canvas
+    /// reports its measured bounds.
+    fn swarm_session_layout(state: &App) -> (f32, f32) {
+        let shown = matches!(state.view, View::SessionDetail { .. })
+            && Self::swarm_active(state)
+            && state.swarm.snapshot.is_some();
+        if !shown {
+            return (0.0, 0.0);
+        }
+        let pinned_h = if state.swarm.pinned.is_some() { crate::components::swarm_rail::PINNED_BAR_H } else { 0.0 };
+        (crate::components::swarm_rail::RAIL_W, pinned_h)
+    }
+
+    /// The Swarm map, or a terminal opened from it, is showing: keep its data fresh.
+    fn swarm_active(state: &App) -> bool {
+        state.config.gui.view == ninox_core::config::GuiView::Swarm
+            && matches!(state.view, View::Fleet | View::SessionDetail { .. })
+    }
+
+    /// The Swarm map is the first tab's content when `[gui] view = swarm`.
+    fn swarm_mounted(state: &App) -> bool {
+        matches!(state.view, View::Fleet) && state.config.gui.view == ninox_core::config::GuiView::Swarm && !state.swarm.fleet_open
     }
 
     /// The thinking animation's clock runs only while its placeholder is on
@@ -8551,7 +9192,7 @@ fn restore_offer(summary: &ninox_core::fleet::startup::RestoreSummary) -> Notifi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ninox_core::{events::Engine, store::Store};
     use tempfile::tempdir;
@@ -8710,7 +9351,7 @@ mod tests {
         assert_eq!(known["s1"].pr_number, Some(9));
     }
 
-    fn pr_session(pr_number: Option<u64>, pr_id: Option<i64>, repo: &str) -> Session {
+    pub(crate) fn pr_session(pr_number: Option<u64>, pr_id: Option<i64>, repo: &str) -> Session {
         Session {
             id: "s1".into(), orchestrator_id: None, name: "w".into(),
             repo: repo.into(), status: ninox_core::types::SessionStatus::PrOpen,
@@ -8854,6 +9495,7 @@ mod tests {
             prs:            HashMap::new(),
             ci_status:      HashMap::new(),
             session_prs:    HashMap::new(),
+            session_tasks:  HashMap::new(),
             github_budget:  None,
             store_poll_tick: 0,
             review_threads: HashMap::new(),
@@ -8900,9 +9542,15 @@ mod tests {
             reset_flow: None,
             restore_modal: None,
             reap_modal: None,
+            archive_modal: None,
+            show_archived: false,
+            archived_info: HashMap::new(),
+            archived_count: 0,
             delete_modal: None,
             terminal_cols:  140,
             terminal_rows:  50,
+            measured_grids: HashMap::new(),
+            terminal_estimates: HashMap::new(),
             window_width:   0.0,
             traffic_lights_end: None,
             window_height:  0.0,
@@ -8910,12 +9558,17 @@ mod tests {
             info_width:     0.0,
             terminal_focused: false,
             terminal_click_marker: false,
+            nav_focus_at: None,
             session_more_open: false,
             poll_tick: 0,
             session_more_hover: false,
             session_confirm: None,
             workspace_facts: HashMap::new(),
             session_activity: HashMap::new(),
+            grants: Vec::new(),
+            grant_open: None,
+            grant_detail: None,
+            grant_error: None,
             drag:            None,
             fleet_filter:    FleetFilter::default(),
             last_fleet_scope: None,
@@ -8935,6 +9588,7 @@ mod tests {
             worker_types: crate::components::worker_types::WorkerTypesState::default(),
             remotes: crate::components::remotes::RemotesState::default(),
             idle: crate::components::idle_view::IdleState::default(),
+            swarm: crate::components::swarm::SwarmState::default(),
             ninox_prompt_target: crate::prompt_agent::PromptTarget::default(),
             ninox_reply_drawer: crate::prompt_agent::ReplyDrawer::default(),
             ninox_turn_select: HashMap::new(),
@@ -9189,9 +9843,7 @@ mod tests {
             title: format!("t-{id}"),
             body: String::new(),
             session_id: None,
-            // Store assigns the current time, so retention pruning cannot
-            // discard this fixture before the notification is polled.
-            created_at: 0,
+            created_at: 1,
         }
     }
 
@@ -9528,6 +10180,51 @@ mod tests {
         assert!(crate::components::reap_modal::reapable(&m.sessions, &m.orchestrators).is_empty());
         let (m, _) = m.update(Message::ReapFinishedClose);
         assert!(m.reap_modal.is_none());
+    }
+
+    #[test]
+    fn archive_confirm_runs_once_and_drops_the_tree_from_the_board() {
+        let _iso = ninox_core::test_isolation::isolate();
+        use crate::components::reap_modal::tests::worker;
+        let mut m = base(test_engine());
+        m.engine.store.upsert_orchestrator(&Orchestrator { id: "o1".into(), name: "o1".into(), created_at: 0 }).unwrap();
+        m.orchestrators = vec![Orchestrator { id: "o1".into(), name: "o1".into(), created_at: 0 }];
+        for id in ["w1", "w2"] {
+            let w = worker(id, "o1", SessionStatus::Done);
+            m.engine.store.upsert_session(&w).unwrap();
+            m.sessions.insert(id.into(), w);
+        }
+        let other = worker("w9", "o2", SessionStatus::Done);
+        m.engine.store.upsert_session(&other).unwrap();
+        m.sessions.insert("w9".into(), other);
+
+        let (m, _) = m.update(Message::ArchiveOpen("o1".into()));
+        assert!(m.archive_modal.is_some());
+        let plan = m.engine.plan_archive("o1");
+        let (m, _) = m.update(Message::ArchivePlanned { id: "o1".into(), plan: plan.map_err(|e| e.to_string()) });
+        assert!(!m.archive_modal.as_ref().unwrap().stops(), "a finished tree needs no stop");
+        let (m, _) = m.update(Message::ArchiveConfirm);
+        assert!(m.archive_modal.as_ref().unwrap().running);
+        let (m, _) = m.update(Message::ArchiveClose);
+        assert!(m.archive_modal.is_some(), "a running archive can't be dismissed");
+
+        m.engine.store.archive_orchestrator("o1", 1).unwrap();
+        let (m, _) = m.update(Message::ArchiveDone(Ok("Archived o1.".into())));
+        assert!(m.sessions.keys().all(|k| k == "w9"), "only the archived tree leaves the board: {:?}", m.sessions.keys());
+        assert_eq!(m.archive_modal.as_ref().unwrap().outcome, Some(Ok("Archived o1.".into())));
+        let (m, _) = m.update(Message::ArchiveClose);
+        assert!(m.archive_modal.is_none());
+    }
+
+    #[test]
+    fn the_archived_toggle_flips_the_fleet_source() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = base(test_engine());
+        assert!(!m.show_archived);
+        let (m, _) = m.update(Message::ArchivedToggle);
+        assert!(m.show_archived);
+        let (m, _) = m.update(Message::ArchivedToggle);
+        assert!(!m.show_archived);
     }
 
     #[test]
@@ -10072,6 +10769,37 @@ mod tests {
         assert!(app.sessions.contains_key("s1"));
     }
 
+    #[test]
+    fn new_opens_the_default_session_in_agent_view() {
+        let _iso = ninox_core::test_isolation::isolate();
+        ninox_core::config::AppConfig::update(|c| c.gui.view = ninox_core::config::GuiView::Agent).unwrap();
+        let store = Arc::new(Store::open(tempdir().unwrap().keep().join("t.db")).unwrap());
+        store.upsert_session(&Session {
+            id: "s1".into(), orchestrator_id: None, name: "w".into(),
+            repo: "r".into(), status: SessionStatus::Working,
+            agent_type: "c".into(), cost_usd: 0.0, started_at: 0,
+            pr_number: None, pr_id: None, workspace_path: None, pid: None,
+            model: None, observed_model: None, context_tokens: None, brain_reads: Vec::new(), brain_write: None,
+            context_used_pct: None, context_total_tokens: None, context_window_size: None,
+            claude_session_id: None,
+            summary: None,
+            terminal_at: None, gate_status: None, merged_at: None,
+            activity: Default::default(), activity_note: None, activity_since: None,
+            machine_id: None,
+            worker_type: None,
+            success_criteria: Vec::new(),
+            completion_outcome: None,
+            self_completed_at: None,
+            cleanup_result: None, cleanup_at: None,
+        }).unwrap();
+        let engine = Engine::new(store);
+        let brain = Arc::new(BrainIndex::open(tempdir().unwrap().keep()).unwrap());
+        let (app, _task) = App::new(engine, std::path::PathBuf::from("/tmp"), brain, std::path::PathBuf::from("/tmp/t.db"));
+        assert!(matches!(&app.view, View::SessionDetail { session_id, panel: DetailPanel::Terminal } if session_id == "s1"), "{:?}", app.view);
+        assert!(app.comment_editors.is_empty(), "Agents view never shows comment editors");
+        assert!(!app.fleet_nav.tree_collapsed, "the session list is the point of the Agents view");
+    }
+
     fn comment(id: i64, pr_id: i64, body: &str) -> Comment {
         Comment {
             id, pr_id, author: "a".into(), body: body.into(),
@@ -10082,7 +10810,7 @@ mod tests {
     /// Shaping a `text_editor::Content` per persisted comment used to run
     /// synchronously inside `App::new`, which iced calls before the window
     /// is ever created — with enough historical comments this blocked the
-    /// window from appearing at all (MLOPS-5188). `review_threads` (plain
+    /// window from appearing at all. `review_threads` (plain
     /// data, no shaping) still loads eagerly; `comment_editors` must now
     /// stay empty until a session's PR is actually viewed.
     #[test]
@@ -10101,7 +10829,7 @@ mod tests {
         assert_eq!(app.review_threads.get(&200).map(Vec::len), Some(1));
     }
 
-    /// User decision on PR #273: the prompt agent (MLOPS-5415) gets no
+    /// User decision on PR #273: the prompt agent gets no
     /// session page or terminal of its own — `NavigateSession` is the
     /// single choke point every navigation path (fleet, search,
     /// notifications) already routes through, so guarding it here covers
@@ -10166,7 +10894,7 @@ mod tests {
     /// was already loaded (another session touched the same PR earlier) by
     /// the time this one's `pr_id` gets set. Without hydrating here too, the
     /// comment cards would render with blank bodies until the user
-    /// navigated away and back (MLOPS-5188 review finding).
+    /// navigated away and back (PROJ-5188 review finding).
     #[test]
     fn pr_opened_hydrates_comment_editors_for_the_session_already_in_view() {
         let e = test_engine();
@@ -10743,6 +11471,14 @@ mod tests {
     /// An orchestrator with one worker, wired into `m.orchestrators`/
     /// `m.sessions` (not the store — `build_fleet_islands` never hits it)
     /// so `build_fleet_islands` resolves a real `IslandKey::Root(orch_id)`.
+    /// Opens an island the way the Fleet board does: a double-click, i.e. two
+    /// `FleetSelectIsland` presses inside the window.
+    fn open_island(m: App, key: ninox_overview::islands::IslandKey) -> App {
+        let (m, _) = m.update(Message::FleetSelectIsland(key.clone()));
+        let (m, _) = m.update(Message::FleetSelectIsland(key));
+        m
+    }
+
     fn fleet_test_app(orch_id: &str, worker_id: &str) -> App {
         let e = test_engine();
         let mut m = base(e);
@@ -10826,7 +11562,7 @@ mod tests {
     fn navigate_fleet_from_a_session_view_lands_on_the_root_board() {
         let _iso = ninox_core::test_isolation::isolate();
         let m = fleet_test_app("o1", "w1");
-        let (m, _) = m.update(Message::FleetOpenIsland(root_key("o1")));
+        let m = open_island(m, root_key("o1"));
         let (m, _) = m.update(Message::NavigateSession("w1".into()));
         let (m, _) = m.update(Message::NavigateFleet);
         assert!(matches!(m.view, View::Fleet));
@@ -11098,7 +11834,7 @@ mod tests {
         assert!(!m.orchestrators.iter().any(|o| o.id == "o1"));
         assert!(m.delete_modal.as_ref().unwrap().results.is_some(), "a kept worktree is reported, not closed silently");
 
-        let (m, _) = fleet_test_app("o1", "w1").update(Message::FleetOpenIsland(ninox_overview::islands::IslandKey::Root("o1".into())));
+        let m = open_island(fleet_test_app("o1", "w1"), ninox_overview::islands::IslandKey::Root("o1".into()));
         let m = with_delete_confirm_open(m, false);
         let (m, _) = m.update(Message::DeleteConfirm);
         let (m, _) = m.update(Message::DeleteDone(vec![("w1".into(), DeleteOutcome::Deleted), ("o1".into(), DeleteOutcome::Deleted)]));
@@ -11111,7 +11847,7 @@ mod tests {
     fn delete_key_on_a_selected_fleet_card_opens_the_confirm() {
         let m = fleet_test_app("o1", "w1");
         let island = ninox_overview::islands::IslandKey::Root("o1".into());
-        let (m, _) = m.update(Message::FleetOpenIsland(island));
+        let m = open_island(m, island);
         let (m, _) = m.update(Message::FleetSelectNode("w1".into()));
         let (m, _) = m.update(key_press(iced::keyboard::Key::Named(iced::keyboard::key::Named::Delete), iced::keyboard::Modifiers::empty()));
         assert_eq!(m.delete_modal.as_ref().map(|d| d.root.as_str()), Some("w1"));
@@ -11128,6 +11864,75 @@ mod tests {
         let mut m = fleet_test_app("o1", "w1");
         m.view = View::SessionDetail { session_id: "w1".into(), panel };
         m
+    }
+
+    fn seed_grant(m: &App, id: &str, worker: &str) {
+        use ninox_core::store::{Grant, GrantState, UserPrompt};
+        let now = ninox_core::prompt_anchor::now_secs();
+        let prompt = UserPrompt {
+            id: format!("p-{id}"), session_id: "o1".into(), text: "Thanks. Yes go ahead and push the branch.".into(),
+            text_hash: ninox_core::store::hash_text("Thanks. Yes go ahead and push the branch."),
+            transcript_path: None, submitted_at: now - 30,
+        };
+        let grant = Grant {
+            id: id.into(), orchestrator_id: "o1".into(), worker_id: worker.into(), user_prompt_id: prompt.id.clone(),
+            quote: "Yes go ahead and push the branch.".into(), preceding_question: None,
+            allow_patterns: vec!["Bash(git push origin feature/x)".into()], note: None, created_at: now - 20,
+            state: GrantState::Active, expires_at: now + 7200,
+        };
+        assert!(m.engine.store.insert_grants_for_anchor(&prompt, &[grant]).unwrap());
+    }
+
+    #[test]
+    fn the_grants_tab_lists_expands_and_revokes_as_the_grants_own_orchestrator() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut m = on_session_page(DetailPanel::Terminal);
+        m.view = View::SessionDetail { session_id: "o1".into(), panel: DetailPanel::Terminal };
+        seed_grant(&m, "g1", "w1");
+        let (m, _) = m.update(Message::SwitchDetailPanel(DetailPanel::Grants));
+        assert_eq!(m.grants.len(), 1);
+        assert_eq!(m.grants[0].status, ninox_core::grants_view::GrantStatus::Active);
+        assert!(m.grant_detail.is_none(), "collapsed until opened");
+        let (m, _) = m.update(Message::GrantToggle("g1".into()));
+        assert_eq!(m.grant_detail.as_ref().map(|d| d.row.id.as_str()), Some("g1"));
+        assert_eq!(m.grant_detail.as_ref().unwrap().full_prompt.as_deref(), Some("Thanks. Yes go ahead and push the branch."));
+        let (m, _) = m.update(Message::GrantRevoke("g1".into()));
+        assert_eq!(m.grant_error, None);
+        assert_eq!(m.grants[0].status, ninox_core::grants_view::GrantStatus::Revoked);
+        assert_eq!(m.grants[0].expires_in, None);
+        let (m, _) = m.update(Message::GrantToggle("g1".into()));
+        assert!(m.grant_detail.is_none(), "toggling again collapses");
+    }
+
+    #[test]
+    fn opening_a_worker_page_loads_its_grants_without_waiting_for_a_tick() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = fleet_test_app("o1", "w1");
+        seed_grant(&m, "g1", "w1");
+        assert!(m.grants.is_empty());
+        let (m, _) = m.update(Message::NavigateSession("w1".into()));
+        assert!(matches!(m.view, View::SessionDetail { .. }));
+        assert!(ninox_core::grants_view::worker_summary(&m.grants, "w1").starts_with("1 active"));
+    }
+
+    #[test]
+    fn revoking_an_unknown_grant_reports_an_error_and_changes_nothing() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = on_session_page(DetailPanel::Grants);
+        seed_grant(&m, "g1", "w1");
+        let (m, _) = m.update(Message::GrantRevoke("nope".into()));
+        assert!(m.grant_error.as_deref().is_some_and(|e| e.contains("could not revoke")));
+        assert_eq!(m.grants.iter().filter(|g| g.status == ninox_core::grants_view::GrantStatus::Active).count(), 1);
+    }
+
+    #[test]
+    fn the_worker_page_loads_grants_for_its_read_only_line() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = on_session_page(DetailPanel::Terminal);
+        seed_grant(&m, "g1", "w1");
+        let (m, _) = m.update(Message::SwitchDetailPanel(DetailPanel::Split));
+        assert!(ninox_core::grants_view::worker_summary(&m.grants, "w1").starts_with("1 active"));
+        assert_eq!(ninox_core::grants_view::worker_summary(&m.grants, "w2"), "No grants");
     }
 
     fn cmd() -> iced::keyboard::Modifiers { iced::keyboard::Modifiers::LOGO }
@@ -11181,7 +11986,7 @@ mod tests {
     #[test]
     fn fleet_to_orchestrator_to_worker_then_back_back_forward() {
         let m = fleet_test_app("o1", "w1");
-        let (m, _) = m.update(Message::FleetOpenIsland(root_key("o1")));
+        let m = open_island(m, root_key("o1"));
         let (m, _) = m.update(Message::NavigateSession("w1".into()));
         assert!(matches!(&m.view, View::SessionDetail { session_id, .. } if session_id == "w1"));
         let (m, _) = m.update(Message::NavBack);
@@ -11201,7 +12006,7 @@ mod tests {
     #[test]
     fn selection_only_changes_do_not_create_history() {
         let m = fleet_test_app("o1", "w1");
-        let (m, _) = m.update(Message::FleetOpenIsland(root_key("o1")));
+        let m = open_island(m, root_key("o1"));
         let depth_marker = m.nav.can_back();
         let (m, _) = m.update(Message::FleetSelectNode("w1".into()));
         let (m, _) = m.update(Message::FleetSelectNode("o1".into()));
@@ -11256,7 +12061,7 @@ mod tests {
     #[test]
     fn back_to_a_place_whose_selected_worker_vanished_still_goes_there() {
         let m = fleet_test_app("o1", "w1");
-        let (m, _) = m.update(Message::FleetOpenIsland(root_key("o1")));
+        let m = open_island(m, root_key("o1"));
         let (m, _) = m.update(Message::FleetSelectNode("w1".into()));
         let (mut m, _) = m.update(Message::NavigateBrain);
         m.sessions.remove("w1");
@@ -11297,14 +12102,13 @@ mod tests {
     }
 
     #[test]
-    fn the_session_page_opens_with_the_terminal_unfocused() {
+    fn the_session_page_opens_with_the_terminal_focused_and_menus_closed() {
         let mut m = fleet_test_app("o1", "w1");
-        m.terminal_focused = true;
         m.session_more_open = true;
         m.session_confirm = Some(crate::components::session_detail::Confirmable::Kill);
         let (m, _) = m.update(Message::NavigateSession("w1".into()));
         assert!(matches!(&m.view, View::SessionDetail { session_id, .. } if session_id == "w1"));
-        assert!(!m.terminal_focused);
+        assert!(m.terminal_focused);
         assert!(!m.session_more_open);
         assert!(m.session_confirm.is_none());
     }
@@ -11479,7 +12283,7 @@ mod tests {
         assert_eq!(body.as_deref(), Some("#!/bin/sh\nexec '/Apps/My Ninox/ninox' connect 'it'\\''s'\n"));
     }
 
-    /// The prompt-agent singleton (MLOPS-5415) lives in `app.sessions` like
+    /// The prompt-agent singleton lives in `app.sessions` like
     /// any other session (so "Open pane" keeps working), but
     /// `fleet_islands::fleet_snapshot` rebuilds its own `FleetSnapshot` from
     /// `app.sessions` directly rather than via `ninox_core::fleet::snapshot
@@ -11859,16 +12663,6 @@ mod tests {
     }
 
     #[test]
-    fn fleet_open_island_switches_to_the_fleet_tab_and_opens_it() {
-        let mut m = fleet_test_app("o1", "w1");
-        m.view = View::Brain;
-        let key = ninox_overview::islands::IslandKey::Root("o1".into());
-        let (m, _) = m.update(Message::FleetOpenIsland(key.clone()));
-        assert!(matches!(m.view, View::Fleet));
-        assert_eq!(m.fleet_nav.open, Some(key));
-    }
-
-    #[test]
     fn fleet_open_node_opens_the_owning_island_with_the_node_selected() {
         let m = fleet_test_app("o1", "w1");
         let (m, _) = m.update(Message::FleetOpenNode("w1".into()));
@@ -11957,7 +12751,7 @@ mod tests {
     fn closing_the_island_clears_a_stale_draft() {
         let m = fleet_test_app("o1", "w1");
         let key = ninox_overview::islands::IslandKey::Root("o1".into());
-        let (m, _) = m.update(Message::FleetOpenIsland(key));
+        let m = open_island(m, key);
         let (m, _) = m.update(Message::FleetSendMessageOpen("w1".into()));
         let (m, _) = m.update(Message::FleetCloseIsland);
         assert_eq!(m.fleet_message_draft, None);
@@ -11967,7 +12761,7 @@ mod tests {
     fn esc_falls_through_to_clearing_selection_when_the_draft_no_longer_matches_it() {
         let m = fleet_test_app("o1", "w1");
         let key = ninox_overview::islands::IslandKey::Root("o1".into());
-        let (m, _) = m.update(Message::FleetOpenIsland(key));
+        let m = open_island(m, key);
         // A draft addressed to a node that is not the current selection —
         // shouldn't normally happen given `discard_draft_for_a_different_
         // node`, but the Esc handler must not rely on that alone.
@@ -11995,7 +12789,7 @@ mod tests {
     fn esc_first_clears_the_selection_then_a_second_esc_closes_the_island() {
         let m = fleet_test_app("o1", "w1");
         let key = ninox_overview::islands::IslandKey::Root("o1".into());
-        let (m, _) = m.update(Message::FleetOpenIsland(key.clone()));
+        let m = open_island(m, key.clone());
         // Opening an island auto-selects its root (`FleetNav::open_island`)
         // — the detail panel/action row are showing, so the first Esc has
         // something to clear.
@@ -12014,7 +12808,7 @@ mod tests {
     fn esc_closes_an_opened_island_immediately_when_nothing_is_selected() {
         let m = fleet_test_app("o1", "w1");
         let key = ninox_overview::islands::IslandKey::Root("o1".into());
-        let (mut m, _) = m.update(Message::FleetOpenIsland(key.clone()));
+        let mut m = open_island(m, key.clone());
         m.fleet_nav.clear_selection();
 
         let (m, _) = m.update(escape_key());
@@ -12026,7 +12820,7 @@ mod tests {
     fn esc_cancels_the_send_message_composer_without_touching_the_selection() {
         let m = fleet_test_app("o1", "w1");
         let key = ninox_overview::islands::IslandKey::Root("o1".into());
-        let (m, _) = m.update(Message::FleetOpenIsland(key.clone()));
+        let m = open_island(m, key.clone());
         let (m, _) = m.update(Message::FleetSendMessageOpen("o1".into()));
         assert!(m.fleet_message_draft.is_some());
 
@@ -12174,7 +12968,7 @@ mod tests {
     #[test]
     fn answers_link_known_sessions() {
         let mut m = fleet_test_app("o1", "w1");
-        m.sessions.get_mut("w1").unwrap().name = "bellhop-worker".into();
+        m.sessions.get_mut("w1").unwrap().name = "widgets-worker".into();
         let m = submitted(m, "who?");
         let generation = m.ninox_prompt_generation;
         let (m, _) = m.update(Message::NinoxPromptDelivered {
@@ -12182,7 +12976,7 @@ mod tests {
             result: Ok(crate::prompt_agent::AnswerSource::Transcript(Default::default())),
         });
         let (m, _) = m.update(Message::NinoxPromptPolled {
-            generation, poll: transcript_poll(&["It's bellhop-worker."], true),
+            generation, poll: transcript_poll(&["It's widgets-worker."], true),
         });
         let linked = crate::components::shell::reply_drawer::linkify(
             &m.ninox_reply_drawer.turns[0].answer,
@@ -12836,9 +13630,9 @@ mod tests {
         let _iso = ninox_core::test_isolation::isolate();
         let (m, _dir) = app_with_one_entry();
         let (m, _) = m.update(Message::BrainEditStart("concepts/a.md".into()));
-        let (m, _) = m.update(Message::BrainEditRepoDraft("ninox, bellhop".into()));
+        let (m, _) = m.update(Message::BrainEditRepoDraft("ninox, widgets".into()));
         let (m, _) = m.update(Message::BrainEditRepoAdd);
-        let (m, _) = m.update(Message::BrainEditRepoRemove("bellhop".into()));
+        let (m, _) = m.update(Message::BrainEditRepoRemove("widgets".into()));
         let (m, _) = m.update(Message::BrainEditBody(iced::widget::text_editor::Action::SelectAll));
         let (m, _) = m.update(Message::BrainEditBody(iced::widget::text_editor::Action::Edit(
             iced::widget::text_editor::Edit::Paste(Arc::new("replaced".into())),
@@ -13146,6 +13940,103 @@ mod tests {
             3,
             "expected the field, the prefix label, and the keycap chips"
         );
+    }
+
+    #[test]
+    fn navigating_to_a_session_focuses_its_terminal() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = base(test_engine());
+        assert!(!m.terminal_focused);
+        let (m, _) = m.update(Message::NavigateSession("s1".into()));
+        assert!(m.terminal_focused, "keystrokes must reach the terminal without a second click");
+    }
+
+    #[test]
+    fn the_press_that_opened_a_session_does_not_unfocus_it() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = base(test_engine());
+        let (m, _) = m.update(Message::NavigateSession("s1".into()));
+        let (m, _) = m.update(Message::MousePressed);
+        assert!(m.terminal_focused, "the opening click's own MousePressed must not clear focus");
+        let (m, _) = m.update(Message::MousePressed);
+        assert!(!m.terminal_focused, "a later click elsewhere still releases focus");
+    }
+
+    #[test]
+    fn reselecting_the_open_session_keeps_its_attach() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = fleet_test_app("o1", "w1");
+        let (m, _) = m.update(Message::NavigateSession("w1".into()));
+        let token = m.next_attach_token;
+        assert!(m.attach.contains_key("w1"));
+        let (mut m, _) = m.update(Message::SwitchDetailPanel(DetailPanel::Info));
+        m.terminal_focused = false;
+        let (m, _) = m.update(Message::NavigateSession("w1".into()));
+        assert_eq!(m.next_attach_token, token, "reselect must not begin a new attach");
+        assert!(m.attach.contains_key("w1"));
+        assert!(m.terminal_focused);
+        assert!(matches!(&m.view, View::SessionDetail { panel, .. } if panel.shows_terminal()));
+    }
+
+    /// The pty must be fitted to the full-width Terminal panel when a
+    /// reselect (or a notification click) brings it forward from Split.
+    #[test]
+    fn reselect_refits_the_terminal_to_the_panel_it_switches_to() {
+        use alacritty_terminal::grid::Dimensions;
+        let _iso = ninox_core::test_isolation::isolate();
+        let cols_after = |reselect: Message| {
+            let mut m = fleet_test_app("o1", "w1");
+            m.window_width = 1400.0;
+            m.window_height = 800.0;
+            m.info_width = 360.0;
+            let (m, _) = m.update(Message::NavigateSession("w1".into()));
+            let (mut m, _) = m.update(Message::SwitchDetailPanel(DetailPanel::Split));
+            m.terminals.insert("w1".into(), crate::components::terminal::TerminalState::new(m.terminal_cols, m.terminal_rows, None));
+            let split_cols = m.terminal_cols as usize;
+            let (m, _) = m.update(reselect);
+            (split_cols, m.terminals.get("w1").unwrap().term.grid().columns())
+        };
+        for (name, reselect) in [("notification", Message::NavigateNotification("w1".into())), ("switch", Message::SwitchDetailPanel(DetailPanel::Terminal))] {
+            let (split, full) = cols_after(reselect);
+            assert!(full > split, "{name}: terminal grid stayed at the Split width ({split}), got {full}");
+        }
+    }
+
+    #[test]
+    fn reselecting_the_showing_terminal_is_a_pure_focus() {
+        use alacritty_terminal::grid::Dimensions;
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut m = fleet_test_app("o1", "w1");
+        m.window_width = 1400.0;
+        m.window_height = 800.0;
+        m.info_width = 360.0;
+        let (m, _) = m.update(Message::NavigateSession("w1".into()));
+        let (mut m, _) = m.update(Message::SwitchDetailPanel(DetailPanel::Terminal));
+        m.terminals.insert("w1".into(), crate::components::terminal::TerminalState::new(m.terminal_cols, m.terminal_rows, None));
+        let (mut m, _) = m.update(Message::SwitchDetailPanel(DetailPanel::Terminal));
+        m.terminals.get_mut("w1").unwrap().scrollback.offset = 7;
+        m.terminal_focused = false;
+        let cols = m.terminals.get("w1").unwrap().term.columns();
+        for msg in [Message::NavigateSession("w1".into()), Message::NavigateNotification("w1".into())] {
+            let (next, _) = m.update(msg);
+            m = next;
+            let t = m.terminals.get("w1").unwrap();
+            assert_eq!(t.scrollback.offset, 7, "a re-click must not reset the history view");
+            assert_eq!(t.term.columns(), cols);
+            assert!(m.terminal_focused);
+            m.terminal_focused = false;
+        }
+    }
+
+    #[test]
+    fn history_navigation_does_not_focus_the_terminal() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let m = fleet_test_app("o1", "w1");
+        let (m, _) = m.update(Message::NavigateSession("w1".into()));
+        let (m, _) = m.update(Message::NavigateBrain);
+        let (m, _) = m.update(Message::NavBack);
+        assert!(matches!(m.view, View::SessionDetail { .. }));
+        assert!(!m.terminal_focused);
     }
 
     #[test]
@@ -14501,7 +15392,7 @@ mod tests {
         assert_eq!(attention_count(&m), 2); // ci_failed + review_pending
     }
 
-    /// The prompt-agent singleton (MLOPS-5415) must never contribute to the
+    /// The prompt-agent singleton must never contribute to the
     /// Board's counts, same as it's excluded from Fleet islands — round-2
     /// review on PR #273 caught `attention_count`/`interrupted_count`/
     /// `total_session_count`/`column_sessions` all missing this.
@@ -14811,12 +15702,13 @@ mod tests {
         assert!(m.clients.contains_key(&sid), "first attach must succeed");
         let old_generation = m.clients.get(&sid).unwrap().generation;
 
-        // Re-click the same session: NavigateSession drops the OLD client
-        // synchronously (dropping AttachedClient kills its process) and
-        // clears the terminal, mirroring the real re-click flow.
-        let (m3, _) = m.update(Message::NavigateSession(sid.clone()));
+        // Leave and come back: dropping the AttachedClient kills its process,
+        // and the return navigation starts a fresh attach. (Re-selecting the
+        // session already on screen keeps its client, so it can't be used.)
+        let (m3, _) = m.update(Message::NavigateBrain);
+        let (m3, _) = m3.update(Message::NavigateSession(sid.clone()));
         m = m3;
-        assert!(!m.clients.contains_key(&sid), "NavigateSession must drop the old client");
+        assert!(!m.clients.contains_key(&sid), "leaving and returning must drop the old client");
 
         // The fresh (NEW) client attaches — different generation.
         let argv2 = ninox_core::tmux::attach_args(&sid).await;
@@ -15430,6 +16322,87 @@ mod tests {
     }
 
     #[test]
+    fn spawn_workspace_presets_persist_through_settings() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("spawn_presets_config.toml");
+        let _iso = ninox_core::test_isolation::isolate_with_config(&config_path);
+        let a = dir.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let mut m = base(test_engine());
+
+        m = m.update(Message::SettingsWorkspaceDraft("/no/such/folder".into())).0;
+        m = m.update(Message::SettingsWorkspaceAdd).0;
+        assert!(m.settings.workspace_error.as_deref().unwrap().contains("does not exist"));
+        assert!(m.config.spawn.workspaces.is_empty());
+
+        m = m.update(Message::SettingsWorkspaceDraft(a.to_string_lossy().into_owned())).0;
+        m = m.update(Message::SettingsWorkspaceAdd).0;
+        assert_eq!((m.settings.workspace_error.clone(), m.settings.workspace_draft.as_str()), (None, ""));
+        let stored = m.config.spawn.workspaces[0].clone();
+
+        m = m.update(Message::SettingsWorkspaceDefault(Some(stored.clone()))).0;
+        let loaded = ninox_core::config::AppConfig::load().unwrap();
+        assert_eq!(loaded.spawn.workspaces, vec![stored.clone()]);
+        assert_eq!(loaded.spawn.default_workspace.as_deref(), Some(stored.as_str()));
+
+        m = m.update(Message::SettingsWorkspaceDefault(None)).0;
+        let loaded = ninox_core::config::AppConfig::load().unwrap();
+        assert_eq!((loaded.spawn.workspaces.clone(), loaded.spawn.default_workspace), (vec![stored.clone()], None), "clearing keeps the preset");
+
+        m = m.update(Message::SettingsWorkspaceRemove(stored)).0;
+        let _ = &m;
+        let loaded = ninox_core::config::AppConfig::load().unwrap();
+        assert!(loaded.spawn.workspaces.is_empty() && loaded.spawn.default_workspace.is_none());
+    }
+
+    #[test]
+    fn spawn_workspace_issues_are_cached_and_refreshed_when_presets_change() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("spawn_issues_config.toml");
+        let _iso = ninox_core::test_isolation::isolate_with_config(&config_path);
+        let gone = dir.path().join("gone").to_string_lossy().into_owned();
+        let mut cfg = ninox_core::config::AppConfig::default();
+        cfg.spawn.workspaces = vec![gone.clone()];
+        cfg.save().unwrap();
+        let mut m = base(test_engine());
+        m.config = cfg;
+        m.settings.refresh_workspace_issues(&m.config);
+        assert!(m.settings.workspace_issues[0].contains("does not exist"));
+
+        m = m.update(Message::SettingsWorkspaceRemove(gone)).0;
+        assert!(m.settings.workspace_issues.is_empty());
+    }
+
+    #[test]
+    fn spawn_dialog_offers_presets_and_prefills_the_default_for_standalone_only() {
+        use crate::components::spawn_modal::SpawnKind;
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("spawn_dialog_presets_config.toml");
+        let _iso = ninox_core::test_isolation::isolate_with_config(&config_path);
+        let a = dir.path().join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let mut m = base(test_engine());
+        m.config.spawn.add_workspace(a.to_str().unwrap(), &m.config.resolved_orchestrator_root()).unwrap();
+        let stored = m.config.spawn.workspaces[0].clone();
+        m.config.spawn.default_workspace = Some(stored.clone());
+
+        m = m.update(Message::SpawnSession).0;
+        let f = m.spawn_modal.as_ref().unwrap();
+        assert_eq!((f.kind, f.workspace.as_str(), f.choices.presets.clone()), (SpawnKind::Orchestrator, "", vec![stored.clone()]));
+
+        m = m.update(Message::SpawnFormKind(SpawnKind::Standalone)).0;
+        assert_eq!(m.spawn_modal.as_ref().unwrap().workspace, stored);
+
+        m = m.update(Message::SpawnFormKind(SpawnKind::Orchestrator)).0;
+        assert_eq!(m.spawn_modal.as_ref().unwrap().workspace, "", "an orchestrator must not inherit the prefill");
+
+        m = m.update(Message::SpawnFormKind(SpawnKind::Standalone)).0;
+        m = m.update(Message::SpawnFormWorkspace("~/typed".into())).0;
+        m = m.update(Message::SpawnFormKind(SpawnKind::Orchestrator)).0;
+        assert_eq!(m.spawn_modal.as_ref().unwrap().workspace, "~/typed", "the user's own text is kept");
+    }
+
+    #[test]
     fn settings_drafts_revert_and_sections_switch() {
         use crate::components::settings_panel::SettingsSection;
         use ninox_ui_shared::settings_form::FieldId;
@@ -15470,7 +16443,7 @@ mod tests {
         {
             let _iso = ninox_core::test_isolation::isolate_with_config(&config_path);
             let m = base(test_engine());
-            assert_eq!(m.config.runtime.backend, Backend::Tmux);
+            assert_eq!(m.config.runtime.backend, Backend::Ptyd);
             // Tmux needs no host, so this stays a pure config write.
             let (m, _) = m.update(Message::SettingsSetRuntimeBackend(Backend::Tmux));
             assert_eq!(m.config.runtime.backend, Backend::Tmux);
@@ -15687,6 +16660,7 @@ mod tests {
                 c.remote_machines.machines = vec![ninox_core::config::MachineProfile {
                     id: "a".into(), label: "A".into(), ssh_target: "a@host".into(),
                     remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
                 }];
                 Some(())
             }).unwrap();
@@ -15752,6 +16726,7 @@ mod tests {
                 c.remote_machines.machines = vec![ninox_core::config::MachineProfile {
                     id: "a".into(), label: "A".into(), ssh_target: "a@host".into(),
                     remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
                 }];
                 Some(())
             }).unwrap();
@@ -15780,6 +16755,7 @@ mod tests {
                 c.remote_machines.machines = vec![ninox_core::config::MachineProfile {
                     id: "a".into(), label: "A".into(), ssh_target: "a@host".into(),
                     remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
                 }];
                 Some(())
             }).unwrap();
@@ -15840,6 +16816,7 @@ mod tests {
                 c.remote_machines.machines.push(ninox_core::config::MachineProfile {
                     id: "a".into(), label: "a".into(), ssh_target: "a@host".into(),
                     remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
                 });
                 Some(())
             }).unwrap();
@@ -15976,6 +16953,7 @@ mod tests {
                 c.remote_machines.machines.push(ninox_core::config::MachineProfile {
                     id: "a".into(), label: "a".into(), ssh_target: "a@host".into(),
                     remote_session: "default".into(), enabled: true,
+            bootstrap: Default::default(),
                 });
                 Some(())
             }).unwrap();
@@ -16603,7 +17581,7 @@ mod tests {
         assert!(m.orchestrators.is_empty() && !m.sessions.contains_key("theme-tokens"));
     }
 
-    /// G4 (MLOPS-5416's Type field): the chosen worker type is recorded on
+    /// G4 (PROJ-5416's Type field): the chosen worker type is recorded on
     /// the spawned Session, for both kinds — previously always hardcoded
     /// `None`.
     #[test]
@@ -17173,6 +18151,8 @@ mod tests {
         use ninox_core::types::{Orchestrator, SessionStatus};
 
         const SIZE: Size = Size { width: 1280.0, height: 800.0 };
+        /// Tall enough for the whole spawn dialog to show without scrolling.
+        const DIALOG: Size = Size { width: 1280.0, height: 1100.0 };
         /// The Split view's terminal is a fixed 140 columns, so its side panel needs a wider window.
         const WIDE: Size = Size { width: 1800.0, height: 900.0 };
 
@@ -17185,7 +18165,7 @@ mod tests {
         }
 
         fn worker(id: &str, name: &str, status: SessionStatus, prs: Vec<SessionPr>) -> (Session, Vec<SessionPr>) {
-            let mut s = pr_session(prs.first().map(|p| p.number), None, "org/bellhop");
+            let mut s = pr_session(prs.first().map(|p| p.number), None, "org/widgets");
             s.id = id.into();
             s.name = name.into();
             s.status = status;
@@ -17207,15 +18187,15 @@ mod tests {
             let mut draft = pr("org/manifests", 990, "Draft: cleanup", PrState::Open, CiVerdict::Passed, 4, 0, 0);
             draft.draft = true;
             let many = vec![
-                pr("org/bellhop", 1466, "Spoke sizing", PrState::Open, CiVerdict::Pending, 28, 0, 25),
-                pr("org/bellhop", 1473, "Add eus2 routes", PrState::Open, CiVerdict::Failed, 9, 3, 0),
+                pr("org/widgets", 1466, "Spoke sizing", PrState::Open, CiVerdict::Pending, 28, 0, 25),
+                pr("org/widgets", 1473, "Add eus2 routes", PrState::Open, CiVerdict::Failed, 9, 3, 0),
                 changes,
                 draft,
                 pr("org/manifests", 989, "Enable euc1 spokes", PrState::Merged, CiVerdict::Passed, 12, 0, 0),
             ];
-            let few = vec![pr("org/bellhop", 412, "Rebase the parser", PrState::Open, CiVerdict::Passed, 4, 0, 0)];
+            let few = vec![pr("org/widgets", 412, "Rebase the parser", PrState::Open, CiVerdict::Passed, 4, 0, 0)];
             for (s, mut prs) in [
-                worker("w-spokes", "mlops-5202-euc1-eus2-spokes", SessionStatus::PrOpen, many),
+                worker("w-spokes", "proj-5202-euc1-eus2-spokes", SessionStatus::PrOpen, many),
                 worker("w-parser", "w-parser", SessionStatus::PrOpen, few),
                 worker("w-none", "w-no-pr-yet", SessionStatus::Working, vec![]),
             ] {
@@ -17268,8 +18248,7 @@ mod tests {
             })
         }
 
-        fn shot(app: &App, size: Size, name: &str) {
-            let Ok(dir) = std::env::var("NINOX_SHOT_DIR") else { return };
+        fn render_pixels(app: &App, size: Size) -> Vec<u8> {
             with_ui(app, size, |ui, renderer| {
                 ui.draw(renderer, &Theme::Dark, &Style { text_color: crate::components::shell::tokens::TEXT }, mouse::Cursor::Unavailable);
                 let (w, h) = (size.width as u32, size.height as u32);
@@ -17284,14 +18263,196 @@ mod tests {
                     crate::components::shell::tokens::BG,
                     &[] as &[&str],
                 );
-                let path = std::path::Path::new(&dir).join(format!("{name}.png"));
                 // The software renderer writes BGRA (what the window compositor expects).
                 let mut rgba = pixels.data().to_vec();
                 for i in (0..rgba.len()).step_by(4) {
                     rgba.swap(i, i + 2);
                 }
-                image::save_buffer(&path, &rgba, w, h, image::ColorType::Rgba8).unwrap();
-            });
+                rgba
+            })
+        }
+
+        fn shot(app: &App, size: Size, name: &str) {
+            let Ok(dir) = std::env::var("NINOX_SHOT_DIR") else { return };
+            let rgba = render_pixels(app, size);
+            let path = std::path::Path::new(&dir).join(format!("{name}.png"));
+            image::save_buffer(&path, &rgba, size.width as u32, size.height as u32, image::ColorType::Rgba8).unwrap();
+        }
+
+        /// With the animated layers off, frames at different animation phases
+        /// are byte-identical (lines, text and cards never move); with them on,
+        /// only the dots and slivers change, a small share of the pixels.
+        #[test]
+        fn swarm_frames_change_only_where_things_animate() {
+            use crate::components::swarm::ANIMATION_OFF;
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            let now = now_ms_i64();
+            seed_swarm_fleet(&store, now);
+            let size = Size::new(1500.0, 1000.0);
+            app.view = View::Fleet;
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            app.window_width = size.width;
+            app.window_height = size.height;
+            app.swarm.refresh(&store, now);
+
+            let render = |app: &App, off: bool| {
+                ANIMATION_OFF.set(off);
+                let px = render_pixels(app, size);
+                ANIMATION_OFF.set(false);
+                px
+            };
+            let still0 = render(&app, true);
+            let mut moved = 0usize;
+            let mut prev = render(&app, false);
+            for _ in 0..10 {
+                app.swarm.tick();
+                assert!(render(&app, true) == still0, "the static layers changed between animation frames");
+                let cur = render(&app, false);
+                moved += prev.chunks(4).zip(cur.chunks(4)).filter(|(a, b)| a != b).count();
+                prev = cur;
+            }
+            assert!(moved > 0, "the dots must move");
+            let share = moved as f32 / (10.0 * size.width * size.height);
+            assert!(share < 0.01, "animated pixels per frame: {:.3}%", share * 100.0);
+            eprintln!("animated share of pixels per frame: {:.4}%", share * 100.0);
+        }
+
+        /// Nav bar with the drawn settings cog (set `NINOX_SHOT_DIR` to write the PNG).
+        #[test]
+        fn shot_nav_settings_cog() {
+            let _iso = ninox_core::test_isolation::isolate();
+            shot(&seeded(View::Fleet), Size::new(1500.0, 800.0), "nav-settings-cog");
+        }
+
+        fn agent_app() -> App {
+            let mut app = seeded(View::Fleet);
+            app.config.gui.view = ninox_core::config::GuiView::Agent;
+            app.window_width = 1500.0;
+            app.window_height = 800.0;
+            app
+        }
+
+        #[test]
+        fn agent_default_session_prefers_needs_you_then_recent() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = agent_app();
+            for s in app.sessions.values_mut() {
+                s.status = SessionStatus::Working;
+                s.activity_since = None;
+                s.started_at = 100;
+            }
+            app.sessions.get_mut("w-none").unwrap().activity_since = Some(500);
+            assert_eq!(App::agent_default_session(&app).as_deref(), Some("w-none"), "most recently active");
+            app.sessions.get_mut("w-parser").unwrap().status = SessionStatus::AwaitingReview;
+            assert_eq!(App::agent_default_session(&app).as_deref(), Some("w-parser"), "needs-you beats recency");
+            app.sessions.clear();
+            assert_eq!(App::agent_default_session(&app), None);
+        }
+
+        #[test]
+        fn switching_to_agent_view_opens_the_default_session_terminal_only() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = seeded(View::Fleet);
+            app.window_width = 1500.0;
+            app.window_height = 800.0;
+            app.sessions.get_mut("w-parser").unwrap().status = SessionStatus::AwaitingReview;
+            let (app, _) = app.update(Message::SettingsSet { id: ninox_ui_shared::settings_form::FieldId::GuiView, text: "agent".into() });
+            assert_eq!(app.config.gui.view, ninox_core::config::GuiView::Agent);
+            assert!(matches!(&app.view, View::SessionDetail { session_id, panel: DetailPanel::Terminal } if session_id == "w-parser"), "{:?}", app.view);
+            let persisted = ninox_core::config::AppConfig::load().unwrap();
+            assert_eq!(persisted.gui.view, ninox_core::config::GuiView::Agent);
+        }
+
+        /// Agents view with a selected session (set `NINOX_SHOT_DIR` to write PNGs).
+        #[test]
+        fn shot_agent_view_selected_session() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = agent_app();
+            app = app.update(Message::NavigateSession("w-spokes".into())).0;
+            app.fleet_nav.tree_collapsed = false;
+            app.terminal_focused = true;
+            let (cols, rows) = (100, 30);
+            let mut term = crate::components::terminal::TerminalState::new(cols, rows, None);
+            term.process(b"\x1b[1m> add the eus2 spokes to the manifest\x1b[0m\r\n\r\n");
+            term.process(b"\x1b[32m\xe2\x97\x8f\x1b[0m Editing manifests/eus2/spokes.yaml\r\n");
+            term.process(b"  \x1b[2m+ 14 lines, - 2 lines\x1b[0m\r\n\r\n> ");
+            app.terminals.insert("w-spokes".into(), term);
+            shot(&app, Size::new(1500.0, 800.0), "agent-view-selected");
+            app.view = View::Fleet;
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            shot(&app, Size::new(1500.0, 800.0), "swarm-placeholder");
+        }
+
+        /// Settings > Appearance with the view picker (set `NINOX_SHOT_DIR` to write the PNG).
+        #[test]
+        fn shot_settings_view_picker() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = seeded(View::Settings);
+            app.window_width = 1280.0;
+            app.window_height = 800.0;
+            app.config.gui.view = ninox_core::config::GuiView::Agent;
+            app.settings.section = crate::components::settings_panel::SettingsSection::Appearance;
+            shot(&app, Size::new(1280.0, 800.0), "settings-view-picker");
+        }
+
+        /// Standalone spawn dialog and Settings > Agents with nothing configured.
+        /// Set `NINOX_SHOT_DIR` (and `NINOX_SHOT_TAG`) to write PNGs.
+        #[test]
+        fn shot_spawn_dialog_and_agents_default() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let tag = std::env::var("NINOX_SHOT_TAG").unwrap_or_else(|_| "default".into());
+            let mut app = seeded(View::Fleet);
+            app.window_height = DIALOG.height;
+            app = app.update(Message::SpawnSession).0;
+            app = app.update(Message::SpawnFormKind(crate::components::spawn_modal::SpawnKind::Standalone)).0;
+            app = app.update(Message::SpawnFormName("fix-login".into())).0;
+            shot(&app, DIALOG, &format!("spawn-dialog-{tag}"));
+            app.spawn_modal = None;
+            app.view = View::Settings;
+            app.settings.section = crate::components::settings_panel::SettingsSection::Agents;
+            shot(&app, Size::new(1280.0, 1100.0), &format!("settings-agents-{tag}"));
+        }
+
+        /// The same screens with two presets, a default and recent folders.
+        #[test]
+        fn shot_spawn_dialog_and_agents_with_presets() {
+            use crate::components::spawn_modal::SpawnKind;
+            let _iso = ninox_core::test_isolation::isolate();
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path().to_path_buf();
+            let make = |rel: &str| {
+                let d = home.join(rel);
+                std::fs::create_dir_all(&d).unwrap();
+                d
+            };
+            let (ninox, infra) = (make("proj/ninox"), make("proj/infra-notes"));
+            let mut app = seeded(View::Fleet);
+            for (i, rel) in ["proj/widgets", "proj/marquee", "proj/ninox/.claude/worktrees/feat-x", "proj/infra-notes"].iter().enumerate() {
+                let d = make(rel);
+                let mut s = pr_session(None, None, "org/x");
+                s.id = format!("recent-{i}");
+                s.started_at = i as i64;
+                s.workspace_path = Some(d.to_string_lossy().into_owned());
+                app.sessions.insert(s.id.clone(), s);
+            }
+            let root = app.config.resolved_orchestrator_root();
+            for d in [&ninox, &infra] {
+                app.config.spawn.add_workspace(d.to_str().unwrap(), &root).unwrap();
+            }
+            app.config.spawn.default_workspace = Some(app.config.spawn.workspaces[0].clone());
+            app.window_height = DIALOG.height;
+            app = app.update(Message::SpawnSession).0;
+            app = app.update(Message::SpawnFormKind(SpawnKind::Standalone)).0;
+            app = app.update(Message::SpawnFormName("fix-login".into())).0;
+            shot(&app, DIALOG, "spawn-dialog-presets-standalone");
+            app = app.update(Message::SpawnFormKind(SpawnKind::Orchestrator)).0;
+            shot(&app, DIALOG, "spawn-dialog-presets-orchestrator");
+            app.spawn_modal = None;
+            app.view = View::Settings;
+            app.settings.section = crate::components::settings_panel::SettingsSection::Agents;
+            shot(&app, Size::new(1280.0, 1100.0), "settings-agents-presets");
         }
 
         /// Offscreen screenshot of the Brain Sources edit view with multi-line
@@ -17302,13 +18463,13 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             ninox_core::brain_rules::write_brain_rules(
                 dir.path(),
-                "MLOps knowledge: how our systems behave, decisions and why, runbooks.\n\nNo personal notes, no secrets, no raw logs.\nPrefer one entry per decision.",
+                "Team knowledge: how our systems behave, decisions and why, runbooks.\n\nNo personal notes, no secrets, no raw logs.\nPrefer one entry per decision.",
             )
             .unwrap();
             let mut app = seeded(View::Brain);
             app.brain_view.mode = BrainMode::Sources;
             app.config.brain.catalogues = vec![ninox_core::config::CatalogueRef {
-                name: "mlops".into(),
+                name: "team".into(),
                 path: dir.path().to_path_buf(),
                 remote: Some("https://github.com/acme/brain/wiki".into()),
                 endpoint: None, region: None, cache_ttl_secs: None, enabled: true,
@@ -17316,8 +18477,133 @@ mod tests {
                 write_rules_override: Some("no transcripts\nonly things I verified myself".into()),
             }];
             app.catalogues = app.config.catalogue_options();
-            let (app, _) = app.update(Message::SourcesOpenEdit("mlops".into()));
+            let (app, _) = app.update(Message::SourcesOpenEdit("team".into()));
             shot(&app, Size::new(1280.0, 1000.0), "sources-rules-edit");
+        }
+
+        /// Fleet island members carry the shared status line: a task-list step,
+        /// a worker-status note, a blocked reason and the dim placeholder.
+        fn status_line_app() -> App {
+            use ninox_core::session_tasks::{TaskItem, TaskList, TaskStatus};
+            let mut app = island_app(false);
+            app.window_width = 1400.0;
+            let items = (1..=9)
+                .map(|n| TaskItem {
+                    id: None,
+                    text: if n == 3 { "Record typed prompts".into() } else { format!("task {n}") },
+                    status: match n { 1 | 2 => TaskStatus::Completed, 3 => TaskStatus::InProgress, _ => TaskStatus::Pending },
+                })
+                .collect();
+            app.session_tasks.insert("w-free".into(), TaskList::from_items(items, 0));
+            app.sessions.get_mut("w-spore").unwrap().activity_note = Some("waiting on the helm chart review".into());
+            let blocked = app.sessions.get_mut("r-blocked").unwrap();
+            blocked.activity_note = Some("[awaiting] permission: Bash `kubectl apply -f deploy.yaml`".into());
+            app
+        }
+
+        #[test]
+        fn island_members_show_the_shared_status_line() {
+            use crate::components::fleet_islands::{build_fleet_islands, member_status_line};
+            use ninox_core::status_line::StatusLineKind;
+            let _iso = ninox_core::test_isolation::isolate();
+            let app = status_line_app();
+            let islands = build_fleet_islands(&app);
+            let line = |id: &str| {
+                let m = islands.iter().flat_map(|i| &i.members).find(|m| m.id == id).unwrap();
+                member_status_line(&app, m).unwrap()
+            };
+            assert_eq!(line("w-free").text, "step 3/9 · Record typed prompts");
+            assert_eq!(line("w-spore").kind, StatusLineKind::Note);
+            let blocked = line("r-blocked");
+            assert_eq!(blocked.kind, StatusLineKind::Blocked);
+            assert_eq!(blocked.text, "Waiting for your approval: kubectl apply -f deploy.yaml");
+            assert_eq!(line("r-ok").text, ninox_core::status_line::NO_TASK_TEXT);
+        }
+
+        #[test]
+        fn sidebar_workers_get_a_status_line_unless_they_are_finished() {
+            use crate::components::shell::tree::status_line_row;
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = status_line_app();
+            let now = crate::components::lifecycle_status::now_millis();
+            assert!(status_line_row(&app, &app.sessions["w-free"], true, now).is_some());
+            assert!(status_line_row(&app, &app.sessions["r-ok"], true, now).is_some());
+            app.sessions.get_mut("r-ok").unwrap().status = SessionStatus::Done;
+            assert!(status_line_row(&app, &app.sessions["r-ok"], true, now).is_none());
+        }
+
+        /// The expanded session tree with the status line under each worker
+        /// (set `NINOX_SHOT_DIR` to write the PNG).
+        #[test]
+        fn shot_sidebar_status_lines() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = status_line_app();
+            app.fleet_nav.tree_collapsed = false;
+            shot(&app, Size::new(1400.0, 800.0), "sidebar-status-lines");
+        }
+
+        /// Set `NINOX_SHOT_DIR` to write the PNG.
+        #[test]
+        fn shot_fleet_status_lines() {
+            let _iso = ninox_core::test_isolation::isolate();
+            shot(&status_line_app(), Size::new(1400.0, 800.0), "fleet-status-lines");
+        }
+
+        /// Offscreen shots of the archive flow: the Fleet toolbar before and
+        /// after there are archived fleets, the confirm modal, and an archived
+        /// island with Revive (set `NINOX_SHOT_DIR` to write them).
+        #[test]
+        fn shot_archive_flow() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let size = Size::new(1400.0, 800.0);
+
+            let app = seeded(View::Fleet);
+            shot(&app, size, "archive-1-fleet-before");
+
+            let mut app = seeded(View::Fleet);
+            app.archived_count = 2;
+            shot(&app, size, "archive-2-fleet-with-archived-toggle");
+
+            let mut app = seeded(View::Fleet);
+            app.archived_count = 2;
+            let (app2, _) = app.update(Message::FleetOpenNode("ninox".into()));
+            shot(&app2, size, "archive-3-orchestrator-actions-archive-button");
+            let live: Vec<Session> = ["w-spokes", "w-parser", "w-none"]
+                .iter()
+                .map(|id| app2.sessions[*id].clone())
+                .chain(std::iter::once(app2.sessions["ninox"].clone()))
+                .collect();
+            let open_prs = ["w-spokes", "w-parser"]
+                .iter()
+                .flat_map(|id| {
+                    app2.session_prs[*id].iter().filter(|p| p.is_open()).map(move |p| (id.to_string(), p.clone()))
+                })
+                .collect();
+            let mut app3 = app2;
+            let mut modal = crate::components::archive_modal::ArchiveModal::new("ninox".into(), "ninox".into());
+            modal.plan = Some(Ok(ninox_core::events::ArchivePlan {
+                orchestrator_id: "ninox".into(),
+                orchestrator_name: "ninox".into(),
+                live,
+                open_prs,
+                queued: Vec::new(),
+            }));
+            app3.archive_modal = Some(modal);
+            shot(&app3, size, "archive-4-confirm-stop-and-archive");
+
+            let mut app = seeded(View::Fleet);
+            app.show_archived = true;
+            app.archived_count = 1;
+            for s in app.sessions.values_mut() {
+                s.status = SessionStatus::Terminated;
+            }
+            app.archived_info.insert(
+                "ninox".into(),
+                crate::app::ArchivedInfo { archived_at: 1_796_133_940_462, workers: 3, summary: Some("rolling out spokes across regions".into()) },
+            );
+            shot(&app, size, "archive-6-archived-grid-card");
+            let (app, _) = app.update(Message::FleetOpenNode("ninox".into()));
+            shot(&app, size, "archive-5-archived-island-revive");
         }
 
         /// Like `shot`, but lays out at logical `size` and rasterises at `scale`,
@@ -17348,6 +18634,164 @@ mod tests {
             });
         }
 
+        fn drawer_app(view: View) -> App {
+            let mut app = seeded(view);
+            app.window_width = SIZE.width;
+            app.window_height = SIZE.height;
+            let (app, _) = app.update(Message::NinoxPromptChanged("what is running?".into()));
+            let (mut app, _) = app.update(Message::NinoxPromptSubmitted);
+            let turn = app.ninox_reply_drawer.latest_mut().unwrap();
+            turn.answer = "Three workers are running:\n\n- `w-parser` is rebasing\n- `w-spokes` has a failing check".into();
+            turn.rendered = iced::widget::markdown::parse(&turn.answer).collect();
+            turn.state = crate::prompt_agent::AnswerState::Done;
+            app
+        }
+
+        #[test]
+        fn drawer_collapse_and_expand_respond_to_clicks() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let app = drawer_app(View::Fleet);
+            let hits = sweep(&app, SIZE);
+            assert!(
+                hits.iter().any(|(_, m)| m.iter().any(|m| matches!(m, Message::NinoxDrawerCollapse))),
+                "no click produced NinoxDrawerCollapse"
+            );
+            let (collapsed, _) = app.update(Message::NinoxDrawerCollapse);
+            let hits = sweep(&collapsed, SIZE);
+            assert!(
+                hits.iter().any(|(_, m)| m.iter().any(|m| matches!(m, Message::NinoxDrawerReopen))),
+                "no click produced NinoxDrawerReopen"
+            );
+        }
+
+        #[test]
+        fn drawer_header_title_toggles_by_click() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let app = drawer_app(View::Fleet);
+            let toggles = |hits: &[(Point, Vec<Message>)]| {
+                hits.iter().filter(|(_, m)| m.iter().any(|m| matches!(m, Message::NinoxDrawerCollapse))).count()
+            };
+            // Collapse button alone is ~100px wide; the title button adds more clickable area.
+            assert!(toggles(&sweep(&app, SIZE)) > 20);
+        }
+
+        #[test]
+        fn clicking_the_scrim_collapses_but_the_panel_swallows_clicks() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let app = drawer_app(View::Fleet);
+            with_ui(&app, SIZE, |ui, renderer| {
+                let scrim = click(ui, renderer, Point::new(600.0, 150.0));
+                assert!(scrim.iter().any(|m| matches!(m, Message::NinoxDrawerCollapse)), "scrim click: {scrim:?}");
+                let panel = click(ui, renderer, Point::new(600.0, 600.0));
+                assert!(!panel.iter().any(|m| matches!(m, Message::NinoxDrawerCollapse)), "panel click: {panel:?}");
+            });
+        }
+
+        #[test]
+        fn sidebar_orchestrator_and_worker_rows_open_the_focused_session_page() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = seeded(View::Fleet);
+            app.window_width = SIZE.width;
+            app.window_height = SIZE.height;
+            app.fleet_nav.tree_collapsed = false;
+            let hits = sweep(&app, SIZE);
+            let opened = |id: &str| hits.iter().filter(|(p, _)| p.x < 280.0)
+                .any(|(_, m)| m.iter().any(|m| matches!(m, Message::NavigateSession(s) if s == id)));
+            assert!(opened("ninox"), "orchestrator row must open its session page");
+            assert!(opened("w-parser"), "worker row must open its session page");
+            let (app, _) = app.update(Message::NavigateSession("w-parser".into()));
+            assert!(matches!(&app.view, View::SessionDetail { session_id, .. } if session_id == "w-parser"));
+            assert!(app.terminal_focused);
+        }
+
+        /// The unified tree (Needs-you block, orchestrator summary, per-worker
+        /// state, ended worker dimmed, unread badge). Set `NINOX_SHOT_DIR`.
+        #[test]
+        fn shot_sidebar_unified() {
+            use ninox_core::types::{ActivityState, GateCheck, GateStatus};
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = seeded(View::Fleet);
+            app.window_width = SIZE.width;
+            app.window_height = SIZE.height;
+            app.fleet_nav.tree_collapsed = false;
+            let now = crate::components::lifecycle_status::now_millis();
+            let mut ci = worker("w-ci", "proj-gpu-colocation-drop", SessionStatus::CiFailed, vec![]).0;
+            ci.pr_number = Some(400);
+            ci.cost_usd = 8.87;
+            ci.started_at = now - 120_000;
+            ci.gate_status = Some(GateStatus { ci: GateCheck::Failing, review: GateCheck::Unknown, mergeable: GateCheck::Unknown, since: 0 });
+            let mut ended = worker("w-ended", "speech-markdown-idempotent", SessionStatus::Terminated, vec![]).0;
+            ended.cost_usd = 5.57;
+            ended.started_at = now - 3 * 3_600_000;
+            ended.activity_since = Some(now - 3 * 3_600_000);
+            let mut busy = worker("w-busy", "rust-template-harden", SessionStatus::Working, vec![]).0;
+            busy.activity = ActivityState::Working;
+            busy.cost_usd = 0.85;
+            busy.started_at = now - 60_000;
+            for s in [ci, ended, busy] {
+                app.sessions.insert(s.id.clone(), s);
+            }
+            app.unread_messages.insert("w-busy".into(), 2);
+            shot(&app, SIZE, "sidebar-unified");
+            let hits = sweep(&app, SIZE);
+            let opens = |id: &str| {
+                hits.iter()
+                    .filter(|(p, _)| p.x < crate::components::shell::tree::EXPANDED_WIDTH)
+                    .filter(|(_, m)| m.iter().any(|m| matches!(m, Message::NavigateSession(s) if s == id)))
+                    .map(|(p, _)| p.y as i32)
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let spans = |ys: std::collections::BTreeSet<i32>| ys.iter().filter(|y| !ys.contains(&(**y - 3))).count();
+            assert_eq!(spans(opens("w-ci")), 2, "pinned under Needs you and under its orchestrator");
+            assert_eq!(spans(opens("w-ended")), 1, "ended workers stay inline");
+            assert_eq!(spans(opens("w-busy")), 1);
+        }
+
+        #[test]
+        fn shot_sidebar() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = seeded(View::Fleet);
+            app.fleet_nav.tree_collapsed = false;
+            shot(&app, SIZE, "sidebar-expanded");
+        }
+
+        #[test]
+        fn shot_drawer() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let app = drawer_app(View::Fleet);
+            shot(&app, SIZE, "drawer-open");
+            let Ok(dir) = std::env::var("NINOX_SHOT_DIR") else { return };
+            // Hover over the header title button.
+            with_ui(&app, SIZE, |ui, renderer| {
+                let at = hover_point(ui, renderer);
+                let mut out = Vec::new();
+                ui.update(&[Event::Mouse(mouse::Event::CursorMoved { position: at })], mouse::Cursor::Available(at), renderer, &mut clipboard::Null, &mut out);
+                ui.draw(renderer, &Theme::Dark, &Style { text_color: crate::components::shell::tokens::TEXT }, mouse::Cursor::Available(at));
+                let (w, h) = (SIZE.width as u32, SIZE.height as u32);
+                let mut pixels = tiny_skia::Pixmap::new(w, h).unwrap();
+                let mut mask = tiny_skia::Mask::new(w, h).unwrap();
+                let iced::Renderer::Secondary(r) = renderer else { panic!() };
+                r.draw(&mut pixels.as_mut(), &mut mask, &iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(w, h), 1.0),
+                    &[Rectangle::with_size(SIZE)], crate::components::shell::tokens::BG, &[] as &[&str]);
+                let mut rgba = pixels.data().to_vec();
+                for i in (0..rgba.len()).step_by(4) { rgba.swap(i, i + 2); }
+                image::save_buffer(std::path::Path::new(&dir).join("drawer-hover.png"), &rgba, w, h, image::ColorType::Rgba8).unwrap();
+            });
+        }
+
+        /// A point on the drawer header's title button (found by scanning for its press).
+        fn hover_point(ui: &mut UserInterface<'_, Message, Theme, iced::Renderer>, renderer: &mut iced::Renderer) -> Point {
+            for x in (60..400).step_by(4) {
+                for y in 275..315 {
+                    let at = Point::new(x as f32, y as f32);
+                    if click(ui, renderer, at).iter().any(|m| matches!(m, Message::NinoxDrawerCollapse)) {
+                        return at;
+                    }
+                }
+            }
+            panic!("title button not found");
+        }
+
         /// Island members with the long names and chips from the user's screenshot.
         fn island_app(compact: bool) -> App {
             let mut app = seeded(View::Fleet);
@@ -17360,11 +18804,11 @@ mod tests {
                 v
             };
             for (id, name, prs) in [
-                ("w-free", "mlops-5578-free-nodes-by-size", two("org/bellhop", 1171)),
-                ("w-spore", "mlops-5218-spore-adopt", one("org/eks-helm-charts", 436)),
-                ("w-ray", "mlops-5870-ray-migrated-source-sweeper", one("org/bellhop", 1462)),
-                ("w-grpc", "mlops-5259-modal-grpc-client", one("org/bellhop", 1450)),
-                ("w-jobset", "mlops-4076-jobset-batch-ui-visibility", one("org/bellhop", 863)),
+                ("w-free", "proj-5578-free-nodes-by-size", two("org/widgets", 1171)),
+                ("w-spore", "proj-5218-spore-adopt", one("org/eks-helm-charts", 436)),
+                ("w-ray", "proj-5870-ray-migrated-source-sweeper", one("org/widgets", 1462)),
+                ("w-grpc", "proj-5259-modal-grpc-client", one("org/widgets", 1450)),
+                ("w-jobset", "proj-4076-jobset-batch-ui-visibility", one("org/widgets", 863)),
             ] {
                 let (s, _) = worker(id, name, SessionStatus::PrOpen, prs.clone());
                 app.session_prs.insert(id.into(), prs);
@@ -17377,7 +18821,7 @@ mod tests {
             orch.status = SessionStatus::Working;
             app.orchestrators.push(Orchestrator { id: "radison".into(), name: "radison UX".into(), created_at: 0 });
             app.sessions.insert("radison".into(), orch);
-            for (id, name, blocked) in [("r-blocked", "mlops-5001-radison-onboarding-flow", true), ("r-ok", "r-ok", false)] {
+            for (id, name, blocked) in [("r-blocked", "proj-5001-radison-onboarding-flow", true), ("r-ok", "r-ok", false)] {
                 let (mut s, _) = worker(id, name, SessionStatus::Working, vec![]);
                 s.orchestrator_id = Some("radison".into());
                 if blocked {
@@ -17518,8 +18962,8 @@ mod tests {
             shot(&app, SIZE, "board");
             let hits = sweep(&app, SIZE);
             let opened = urls(&hits);
-            assert!(opened.contains("https://github.com/org/bellhop/pull/1466"), "{opened:?}");
-            assert!(opened.contains("https://github.com/org/bellhop/pull/412"), "{opened:?}");
+            assert!(opened.contains("https://github.com/org/widgets/pull/1466"), "{opened:?}");
+            assert!(opened.contains("https://github.com/org/widgets/pull/412"), "{opened:?}");
             assert!(hits.iter().any(|(_, m)| m.iter().any(|m| matches!(m, Message::NavigateSession(id) if id == "w-spokes"))), "the card itself still navigates");
             assert_chip_clicks_do_not_also_select(&hits);
         }
@@ -17536,7 +18980,6 @@ mod tests {
         fn sidebar_row_chips_open_the_pr_and_do_not_select_the_row() {
             let mut app = seeded(View::Fleet);
             app.fleet_nav.tree_collapsed = false;
-            app.sidebar.expanded_orchestrators.insert("ninox".into());
             shot(&app, SIZE, "fleet-islands-and-sidebar");
             let hits = sweep(&app, SIZE);
             let sidebar_hits: Vec<_> = hits.iter().filter(|(p, _)| p.x < crate::components::shell::tree::EXPANDED_WIDTH).cloned().collect();
@@ -17560,7 +19003,7 @@ mod tests {
             let hits = sweep(&app, SIZE);
             let in_main = hits;
             // A narrow row folds the five PRs to a `5 PRs` chip that opens the session.
-            let lead = urls(&in_main).contains("https://github.com/org/bellhop/pull/1473");
+            let lead = urls(&in_main).contains("https://github.com/org/widgets/pull/1473");
             let count = in_main.iter().any(|(_, m)| m.iter().any(|m| matches!(m, Message::NavigateSession(id) if id == "w-spokes")));
             assert!(lead || count, "island row chip missing: the lead (failing) PR chip or the count chip");
             assert_chip_clicks_do_not_also_select(&in_main);
@@ -17570,7 +19013,7 @@ mod tests {
             focus.fleet_nav.open_island(ninox_overview::islands::IslandKey::Root("ninox".into()), &islands);
             shot(&focus, SIZE, "fleet-graph");
             let hits = sweep(&focus, SIZE);
-            assert!(urls(&hits).contains("https://github.com/org/bellhop/pull/1466"), "graph card chip missing");
+            assert!(urls(&hits).contains("https://github.com/org/widgets/pull/1466"), "graph card chip missing");
             assert_chip_clicks_do_not_also_select(&hits);
         }
 
@@ -17722,6 +19165,455 @@ mod tests {
                 shot(&app, SIZE, name);
             }
         }
+
+        /// A fleet like the approved mock-up: six orchestrators, workers in
+        /// every state, two cross-tree threads with topics, one landed worker.
+        fn seed_swarm_fleet(store: &ninox_core::Store, now: i64) {
+            use ninox_core::types::{ActivityState, CompletionOutcome, MessageKind, MessageOutcome};
+        let orchs = [
+            ("billing", "[PROJ-6001] Billing migration"),
+            ("offline", "[PROJ-6077] Offline inference on the new scheduler"),
+            ("queue", "Queue rollout"),
+            ("ninox", "ninox · grants and swarm view"),
+            ("security", "[SEC-12] Security rollout"),
+            ("docs", "Docs refresh"),
+        ];
+        for (id, name) in orchs {
+            store.upsert_orchestrator(&Orchestrator { id: id.into(), name: name.into(), created_at: 1 }).unwrap();
+        }
+        type DemoWorker<'a> = (&'a str, &'a str, &'a str, ActivityState, Option<&'a str>, Option<&'a str>, SessionStatus);
+        let workers: &[DemoWorker] = &[
+            ("ledger-backfill", "billing", "ledger-backfill", ActivityState::Working, Some("Backfill March invoices"), None, SessionStatus::Working),
+            ("ncu-profiling", "billing", "ncu-profiling", ActivityState::Working, Some("Profile slow kernels on H100"), Some("researcher"), SessionStatus::Working),
+            ("stripe-webhooks", "billing", "stripe-webhooks", ActivityState::Working, Some("Verify webhook signatures"), None, SessionStatus::Working),
+            ("gpu-pool-euw2", "offline", "gpu-pool-euw2", ActivityState::Working, Some("Add euw2 GPU node pool"), None, SessionStatus::Working),
+            ("gate-pr2-pr3", "offline", "gate-pr2-pr3", ActivityState::Blocked, Some("Waiting for your approval: kubectl apply"), None, SessionStatus::Working),
+            ("retention-job", "offline", "retention-job", ActivityState::Working, Some("Backfill retention job"), None, SessionStatus::CiFailed),
+            ("review-1606", "offline", "review-1606", ActivityState::Working, Some("Review gate PR #1606"), Some("evaluator"), SessionStatus::Working),
+            ("kuberay-dev", "queue", "kuberay-dev", ActivityState::Working, Some("Port KubeRay to product-dev"), None, SessionStatus::Working),
+            ("sg-8082", "queue", "sg-8082", ActivityState::Idle, None, None, SessionStatus::Working),
+            ("v1-grants", "ninox", "v1-grants", ActivityState::Working, Some("Record typed prompts"), None, SessionStatus::Working),
+            ("v1-swarm-hook", "ninox", "v1-swarm-hook", ActivityState::Working, Some("Mirror task list into ninox, a long status line that has to wrap to a second line"), None, SessionStatus::Working),
+            ("ci-apt-followup", "ninox", "ci-apt-followup", ActivityState::Working, Some("Convert release workflow"), None, SessionStatus::Working),
+            ("row-signing", "security", "row-signing", ActivityState::Working, Some("Draft row signing design"), Some("researcher"), SessionStatus::Working),
+            ("validator-impl", "security", "validator-impl", ActivityState::Working, Some("Coordinating 6 messages"), None, SessionStatus::Working),
+            ("runbook-gpu", "docs", "runbook-gpu", ActivityState::Working, Some("Update GPU runbook"), None, SessionStatus::Working),
+            ("api-ref", "docs", "api-ref", ActivityState::Working, Some("Regenerate API reference"), None, SessionStatus::Working),
+            ("landed-one", "ninox", "ci-apt-followup-2", ActivityState::Idle, None, None, SessionStatus::Done),
+        ];
+        for (id, orch, name, activity, note, ty, status) in workers {
+            let mut s = pr_session(None, None, "org/ninox");
+            s.id = (*id).into();
+            s.name = (*name).into();
+            s.orchestrator_id = Some((*orch).into());
+            s.status = status.clone();
+            s.started_at = now - 3_600_000;
+            s.activity = *activity;
+            s.activity_note = note.map(Into::into);
+            s.activity_since = Some(if *id == "sg-8082" { now - 14 * 60_000 } else { now - 120_000 });
+            s.worker_type = ty.map(Into::into);
+            if *id == "landed-one" {
+                s.pr_number = Some(443);
+                s.completion_outcome = Some(CompletionOutcome { summary: "merged".into(), evidence: vec![], completed_at: now - 4_000 });
+            }
+            store.upsert_session(&s).unwrap();
+        }
+        for (from, to, text, at) in [
+            ("offline", "queue", "Can the stage overlay land before the queue cutover?", now - 3_000_000),
+            ("queue", "offline", "Yes, after kuberay-dev rebases.", now - 2_400_000),
+            ("validator-impl", "offline", "Retention schema vs row signing: which wins?", now - 600_000),
+        ] {
+            store.record_message_attempt(Some(from), to, text, MessageKind::Freeform, MessageOutcome::Delivered, None, None, at).unwrap();
+        }
+        for i in 0..9 {
+            store.record_message_attempt(Some("offline"), "queue", &format!("hand-off note {i}"), MessageKind::Freeform, MessageOutcome::Delivered, None, None, now - 2_000_000 + i * 1000).unwrap();
+        }
+        store.set_thread_topic("offline", "queue", "stage overlay hand-off", now).unwrap();
+        store.set_thread_topic("validator-impl", "offline", "retention schema vs row signing", now).unwrap();
+        }
+
+        /// Writes the demo fleet to `$NINOX_SEED_DB` for an isolated dev run:
+        /// `NINOX_SEED_DB=/tmp/x/ninox.db cargo test -p ninox-gui seed_swarm_demo_db -- --ignored`.
+        #[test]
+        #[ignore = "writes the file named by NINOX_SEED_DB"]
+        fn seed_swarm_demo_db() {
+            let path = std::env::var("NINOX_SEED_DB").expect("set NINOX_SEED_DB to the database file to create");
+            let store = ninox_core::Store::open(&path).unwrap();
+            seed_swarm_fleet(&store, now_ms_i64());
+        }
+
+        /// The Swarm map from a copy of the real fleet store. Needs
+        /// `NINOX_SWARM_DEMO_DB` (a copy, never the live file) and
+        /// `NINOX_SHOT_DIR`; run with `--ignored`.
+        #[test]
+        #[ignore]
+        fn shot_swarm_real() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            let size = Size::new(2150.0, 1130.0);
+            app.view = View::Fleet;
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            app.window_width = size.width;
+            app.window_height = size.height;
+            app.swarm.refresh(&store, now_ms_i64());
+            shot(&app, size, "swarm-real");
+        }
+
+        /// The Swarm map with its rail, the thread drawer, and a session
+        /// terminal opened from a rail entry. Set `NINOX_SHOT_DIR` to write PNGs.
+        #[test]
+        fn shot_swarm_rail_states() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            let now = now_ms_i64();
+            seed_swarm_fleet(&store, now);
+            let size = Size::new(1800.0, 1000.0);
+            app.view = View::Fleet;
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            app.window_width = size.width;
+            app.window_height = size.height;
+            for sess in store.list_sessions().unwrap() {
+                app.sessions.insert(sess.id.clone(), sess);
+            }
+            app.swarm.refresh(&store, now);
+            shot(&app, size, "swarm-rail");
+
+            let t = app.swarm.snapshot.as_ref().unwrap().threads[0].clone();
+            let (app, _) = app.update(Message::SwarmOpenThread { a: t.a_id.clone(), b: t.b_id.clone() });
+            assert!(app.swarm.drawer.as_ref().is_some_and(|d| !d.messages.is_empty()), "the thread has messages");
+            let (app, _) = app.update(Message::SwarmDrawerDraft("hold the overlay until euc1 is done".into()));
+            assert_eq!(app.swarm.drawer.as_ref().unwrap().draft, "hold the overlay until euc1 is done");
+            shot(&app, size, "swarm-thread-drawer");
+            let (app, _) = app.update(Message::SwarmCloseDrawer);
+            assert!(app.swarm.drawer.is_none());
+
+            let entry = app.swarm.snapshot.as_ref().unwrap().rail.needs_decision[0].clone();
+            let (mut app, _) = app.update(Message::SwarmOpenEntry(entry.id.clone()));
+            assert!(matches!(&app.view, View::SessionDetail { session_id, .. } if *session_id == entry.session_id), "{:?}", app.view);
+            assert_eq!(app.swarm.pinned.as_ref().map(|e| e.id.clone()), Some(entry.id));
+            let mut term = crate::components::terminal::TerminalState::new(100, 30, None);
+            term.process(b"\x1b[1m> deploy the stage overlay\x1b[0m\r\n\x1b[33m? Run kubectl apply -f gate.yaml on stage?\x1b[0m\r\n");
+            app.terminals.insert(entry.session_id.clone(), term);
+            shot(&app, size, "swarm-terminal-open");
+            let (app, _) = app.update(Message::NavigateFleet);
+            assert!(matches!(app.view, View::Fleet) && app.swarm.pinned.is_none(), "← Swarm returns to the map");
+        }
+
+        /// A session opened from the Swarm map sits beside the rail, so its
+        /// pty budget is the full-width one minus `RAIL_W`; it is unchanged
+        /// outside Swarm, and the canvas's measured bounds then win.
+        #[test]
+        fn swarm_rail_is_subtracted_from_the_session_terminal_budget() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            let now = now_ms_i64();
+            seed_swarm_fleet(&store, now);
+            for sess in store.list_sessions().unwrap() {
+                app.sessions.insert(sess.id.clone(), sess);
+            }
+            app.window_width = 1800.0;
+            app.window_height = 1000.0;
+            app.swarm.refresh(&store, now);
+            let sid = app.swarm.snapshot.as_ref().unwrap().rail.needs_decision[0].session_id.clone();
+            let (cell_w, _) = crate::components::terminal::cell_size(crate::components::terminal::FONT_SIZE);
+            app.terminals.insert(sid.clone(), crate::components::terminal::TerminalState::new(10, 10, None));
+            app.view = View::SessionDetail { session_id: sid.clone(), panel: DetailPanel::Terminal };
+
+            app.config.gui.view = ninox_core::config::GuiView::Fleet;
+            let plain = App::resize_terminals(&mut app).into_iter().find(|(s, ..)| *s == sid).unwrap().1;
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            let swarm = App::resize_terminals(&mut app).into_iter().find(|(s, ..)| *s == sid).unwrap().1;
+
+            let lost = (crate::components::swarm_rail::RAIL_W / cell_w).ceil() as u16;
+            assert!(plain - swarm >= lost - 1 && plain - swarm <= lost + 1, "plain {plain}, swarm {swarm}, rail eats ~{lost}");
+            app.swarm.snapshot = None;
+            let no_rail = App::resize_terminals(&mut app).into_iter().find(|(s, ..)| *s == sid).unwrap().1;
+            assert_eq!(no_rail, plain, "no snapshot, no rail drawn, nothing to subtract");
+        }
+
+        /// The rail appears when the first snapshot lands, with no pointer or
+        /// key event involved.
+        #[test]
+        fn the_session_terminal_resizes_when_the_swarm_rail_appears() {
+            use alacritty_terminal::grid::Dimensions;
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            seed_swarm_fleet(&store, now_ms_i64());
+            for sess in store.list_sessions().unwrap() {
+                app.sessions.insert(sess.id.clone(), sess);
+            }
+            app.window_width = 1800.0;
+            app.window_height = 1000.0;
+            ninox_core::config::AppConfig::update(|c| c.gui.view = ninox_core::config::GuiView::Swarm).unwrap();
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            let sid = store.list_sessions().unwrap().into_iter().find(|s| s.orchestrator_id.is_some()).unwrap().id;
+            app.view = View::SessionDetail { session_id: sid.clone(), panel: DetailPanel::Terminal };
+            app.terminals.insert(sid.clone(), crate::components::terminal::TerminalState::new(10, 10, None));
+            assert!(app.swarm.snapshot.is_none());
+            let cols = |m: &App| m.terminals.get(&sid).unwrap().term.grid().columns();
+
+            App::resize_terminals(&mut app);
+            let without_rail = cols(&app);
+            let (app, _) = app.update(Message::PollSessions);
+            assert!(app.swarm.snapshot.is_some(), "the poll loads the swarm snapshot");
+            let with_rail = cols(&app);
+            assert!(with_rail < without_rail, "rail arrived: {without_rail} -> {with_rail}");
+        }
+
+        #[test]
+        fn reflow_keeps_the_measured_grid_over_the_window_estimate() {
+            use alacritty_terminal::grid::Dimensions;
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            app.window_width = 1800.0;
+            app.window_height = 1000.0;
+            app.terminals.insert("s1".into(), crate::components::terminal::TerminalState::new(257, 37, None));
+            let (mut app, _) = app.update(Message::TerminalBounds { session_id: "s1".into(), cols: 214, rows: 35 });
+            App::reflow(&mut app);
+            let grid = app.terminals.get("s1").unwrap().term.grid();
+            assert_eq!((grid.columns(), grid.screen_lines()), (214, 35));
+        }
+
+        #[test]
+        fn a_new_measurement_replaces_the_old_one_across_reflows() {
+            use alacritty_terminal::grid::Dimensions;
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            app.window_width = 1800.0;
+            app.window_height = 1000.0;
+            app.terminals.insert("s1".into(), crate::components::terminal::TerminalState::new(257, 37, None));
+            let (mut app, _) = app.update(Message::TerminalBounds { session_id: "s1".into(), cols: 214, rows: 35 });
+            app.window_width = 1400.0;
+            App::reflow(&mut app);
+            let (mut app, _) = app.update(Message::TerminalBounds { session_id: "s1".into(), cols: 170, rows: 35 });
+            App::reflow(&mut app);
+            let grid = app.terminals.get("s1").unwrap().term.grid();
+            assert_eq!((grid.columns(), grid.screen_lines()), (170, 35));
+            assert_eq!(app.measured_grids.get("s1").map(|m| m.grid), Some((170, 35)));
+        }
+
+        /// A Swarm worker session open in Split, no terminal measured yet.
+        fn measured_layout_app() -> (App, String) {
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            seed_swarm_fleet(&store, now_ms_i64());
+            for sess in store.list_sessions().unwrap() {
+                app.sessions.insert(sess.id.clone(), sess);
+            }
+            app.window_width = 1800.0;
+            app.window_height = 1000.0;
+            ninox_core::config::AppConfig::update(|c| c.gui.view = ninox_core::config::GuiView::Swarm).unwrap();
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            let sid = store.list_sessions().unwrap().into_iter().find(|s| s.orchestrator_id.is_some()).unwrap().id;
+            app.view = View::SessionDetail { session_id: sid.clone(), panel: DetailPanel::Split };
+            app.terminals.insert(sid.clone(), crate::components::terminal::TerminalState::new(10, 10, None));
+            (app, sid)
+        }
+
+        fn measure(app: App, sid: &str, grid: (u16, u16)) -> App {
+            let (app, _) = app.update(Message::TerminalBounds { session_id: sid.into(), cols: grid.0, rows: grid.1 });
+            app
+        }
+
+        fn load_rail(app: &mut App) {
+            let store = app.engine.store.clone();
+            app.swarm.refresh(&store, now_ms_i64());
+        }
+
+        #[test]
+        fn measured_grid_holds_until_the_layout_changes() {
+            const MEASURED: (u16, u16) = (100, 30);
+            type Setup = fn(&mut App);
+            let cases: [(&str, Setup, Setup); 6] = [
+                ("window width", |_| {}, |a| a.window_width = 1500.0),
+                ("window height", |_| {}, |a| a.window_height = 800.0),
+                ("sidebar toggle", |_| {}, |a| a.fleet_nav.tree_collapsed = !a.fleet_nav.tree_collapsed),
+                ("info pane width", |_| {}, |a| a.info_width += 120.0),
+                ("swarm rail arrives", |_| {}, load_rail),
+                ("pinned bar appears", load_rail, |a| {
+                    let entry = a.swarm.snapshot.as_ref().unwrap().rail.needs_decision[0].clone();
+                    a.swarm.pinned = Some(entry);
+                }),
+            ];
+            for (name, pre, change) in cases {
+                let _iso = ninox_core::test_isolation::isolate();
+                let (mut app, sid) = measured_layout_app();
+                pre(&mut app);
+                App::reflow(&mut app);
+                let mut app = measure(app, &sid, MEASURED);
+                assert!(App::resize_terminals(&mut app).is_empty(), "{name}: same layout re-sends nothing");
+                assert_eq!(app.terminals[&sid].wanted(), MEASURED, "{name}: measure holds");
+
+                change(&mut app);
+                let sent = App::resize_terminals(&mut app);
+                let wanted = app.terminals[&sid].wanted();
+                assert_ne!(wanted, MEASURED, "{name}: the new estimate applies without a new measure");
+                assert_eq!(sent, vec![(sid.clone(), wanted.0, wanted.1)], "{name}: and reaches the pty");
+                assert!(app.measured_grids.is_empty(), "{name}: stale measure dropped");
+
+                let app = measure(app, &sid, MEASURED);
+                assert_eq!(app.terminals[&sid].wanted(), MEASURED, "{name}: the next measure wins");
+            }
+        }
+
+        #[test]
+        fn an_info_drag_previews_locally_and_the_release_sends_once() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let (mut app, sid) = measured_layout_app();
+            App::sync_ptys(&mut app);
+            let pty = app.terminals[&sid].sent();
+            let mut previews = Vec::new();
+            for width in [340.0, 380.0, 420.0] {
+                app.info_width = width;
+                App::resize_terminals(&mut app);
+                previews.push(app.terminals[&sid].grid_size());
+                assert_eq!(app.terminals[&sid].sent(), pty, "a preview never tells the pty");
+            }
+            assert!(previews.windows(2).all(|w| w[0] != w[1]), "the grid follows the drag");
+
+            let pending = App::resize_terminals(&mut app);
+            let end = app.terminals[&sid].wanted();
+            assert_eq!(pending, vec![(sid.clone(), end.0, end.1)], "release finds the final size pending");
+            App::sync_ptys(&mut app);
+            assert_eq!(app.terminals[&sid].sent(), end);
+            assert!(App::resize_terminals(&mut app).is_empty(), "and sends it exactly once");
+        }
+
+        #[test]
+        fn one_sessions_measure_does_not_reach_another() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let (mut app, a) = measured_layout_app();
+            app.terminals.insert("b".into(), crate::components::terminal::TerminalState::new(10, 10, None));
+            App::reflow(&mut app);
+            let b_before = app.terminals["b"].wanted();
+            let mut app = measure(app, &a, (100, 30));
+            App::reflow(&mut app);
+            assert_eq!(app.terminals[&a].wanted(), (100, 30));
+            assert_eq!(app.terminals["b"].wanted(), b_before);
+            app.window_width = 1500.0;
+            App::reflow(&mut app);
+            assert_ne!(app.terminals[&a].wanted(), (100, 30), "a layout change drops it");
+            assert_ne!(app.terminals["b"].wanted(), (100, 30));
+        }
+
+        #[test]
+        fn another_clients_size_notice_neither_resends_nor_blocks_a_layout_change() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let (mut app, sid) = measured_layout_app();
+            App::reflow(&mut app);
+            let mut app = measure(app, &sid, (100, 30));
+            app.terminals.get_mut(&sid).unwrap().process(b"\x1b[8;20;80t");
+            assert_eq!(app.terminals[&sid].grid_size(), (80, 20));
+            assert!(app.terminals[&sid].follows_another_client());
+
+            assert!(App::resize_terminals(&mut app).is_empty(), "no resize ping-pong with the other client");
+            assert_eq!(app.terminals[&sid].wanted(), (100, 30));
+
+            App::reclaim_pane(&mut app, &sid);
+            assert_eq!(app.terminals[&sid].wanted(), (100, 30), "reclaim keeps this view's size");
+            assert!(app.terminals[&sid].follows_another_client(), "the grid moves only on the host's notice");
+
+            app.window_width = 1500.0;
+            let sent = App::resize_terminals(&mut app);
+            let wanted = app.terminals[&sid].wanted();
+            assert_ne!(wanted, (100, 30));
+            assert_eq!(sent, vec![(sid.clone(), wanted.0, wanted.1)], "a layout change sends the new size");
+        }
+
+        #[test]
+        fn a_closed_sessions_measurement_is_dropped() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            app.terminals.insert("s1".into(), crate::components::terminal::TerminalState::new(257, 37, None));
+            let (mut app, _) = app.update(Message::TerminalBounds { session_id: "s1".into(), cols: 214, rows: 35 });
+            app.terminals.remove("s1");
+            App::reflow(&mut app);
+            assert!(app.measured_grids.is_empty());
+        }
+
+        #[test]
+        fn terminal_bounds_message_resizes_the_grid_to_the_measured_size() {
+            use alacritty_terminal::grid::Dimensions;
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            app.terminals.insert("s1".into(), crate::components::terminal::TerminalState::new(257, 37, None));
+            let (app, _) = app.update(Message::TerminalBounds { session_id: "s1".into(), cols: 214, rows: 35 });
+            let grid = app.terminals.get("s1").unwrap().term.grid();
+            assert_eq!((grid.columns(), grid.screen_lines()), (214, 35));
+        }
+
+        /// Before/after for the clipped Swarm terminal: the same long line in
+        /// the grid the old budget asked for and in the rail-aware one.
+        /// Set `NINOX_SHOT_DIR` to write PNGs.
+        #[test]
+        fn shot_swarm_terminal_fit() {
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            let now = now_ms_i64();
+            seed_swarm_fleet(&store, now);
+            let size = Size::new(1800.0, 1000.0);
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            app.window_width = size.width;
+            app.window_height = size.height;
+            for sess in store.list_sessions().unwrap() {
+                app.sessions.insert(sess.id.clone(), sess);
+            }
+            app.swarm.refresh(&store, now);
+            let entry = app.swarm.snapshot.as_ref().unwrap().rail.needs_decision[0].clone();
+            let (mut app, _) = app.update(Message::SwarmOpenEntry(entry.id.clone()));
+            let line = "The migration finished and the dashboards were rebuilt, then every downstream consumer was re-pointed at the new tables before the old ones were dropped. The mapping of old to new column names is in the follow-up note.\r\n";
+            let put = |app: &mut App, cols: u16, rows: u16, name: &str| {
+                let mut term = crate::components::terminal::TerminalState::new(cols, rows, None);
+                term.process(line.repeat(6).as_bytes());
+                app.terminals.insert(entry.session_id.clone(), term);
+                shot(app, size, name);
+            };
+            let sid = entry.session_id.clone();
+            let size_of = |app: &mut App| App::resize_terminals(app).into_iter().find(|(s, ..)| *s == sid).unwrap();
+            put(&mut app, 10, 10, "swarm-terminal-before");
+            let rail = app.swarm.snapshot.take();
+            let (_, before_cols, rows) = size_of(&mut app);
+            app.swarm.snapshot = rail;
+            put(&mut app, before_cols, rows, "swarm-terminal-before");
+            let (_, after_cols, rows) = size_of(&mut app);
+            put(&mut app, after_cols, rows, "swarm-terminal-after");
+            assert!(after_cols < before_cols);
+        }
+
+        /// A seeded fleet rendered as the Swarm map: threads, a needs-you
+        /// card, an issue, a landed worker, then the same map mid-animation
+        /// after a new cross-tree message. Set `NINOX_SHOT_DIR` to write PNGs.
+        #[test]
+        fn shot_swarm_map() {
+            use ninox_core::types::{MessageKind, MessageOutcome};
+            let _iso = ninox_core::test_isolation::isolate();
+            let mut app = base(test_engine());
+            let store = app.engine.store.clone();
+            let now = now_ms_i64();
+            seed_swarm_fleet(&store, now);
+
+            let size = Size::new(1500.0, 1000.0);
+            app.view = View::Fleet;
+            app.config.gui.view = ninox_core::config::GuiView::Swarm;
+            app.window_width = size.width;
+            app.window_height = size.height;
+            app.swarm.refresh(&store, now);
+            shot(&app, size, "swarm-map");
+
+            store.record_message_attempt(Some("queue"), "offline", "Rebased; the overlay is ready for your review.", MessageKind::Freeform, MessageOutcome::Delivered, None, None, now + 1_000).unwrap();
+            app.swarm.refresh(&store, now + 1_000);
+            for _ in 0..50 {
+                app.swarm.tick();
+            }
+            assert!(!app.swarm.effects.is_empty(), "the new message animates");
+            shot(&app, size, "swarm-map-message");
+        }
+
     }
 
 }

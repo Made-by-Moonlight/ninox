@@ -243,6 +243,6 @@ mod display_path_tests {
     fn home_prefix_matches_whole_components_only() {
         let home = Some(OsStr::new("/Users/alice"));
         assert_eq!(shorten_path("/Users/alice/plan.md", home), "~/plan.md");
-        assert_eq!(shorten_path("/Users/dev/plan.md", home), "/Users/dev/plan.md");
+        assert_eq!(shorten_path("/Users/alice.smith/plan.md", home), "/Users/alice.smith/plan.md");
     }
 }

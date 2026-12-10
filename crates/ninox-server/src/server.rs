@@ -1,8 +1,10 @@
 use crate::routes::{
     brain::brain_router,
     events::events_router,
+    fleet_events::fleet_events_router,
     orchestrators::orchestrators_router,
     sessions::sessions_router,
+    swarm::swarm_router,
     terminal::terminal_router,
 };
 use ninox_core::{embeddings::Embedder, events::Engine, server_control::ServerInfo, BrainIndex};
@@ -31,6 +33,8 @@ pub async fn start(
         .nest("/api/v1/sessions", terminal_router(engine.clone()))
         .nest("/api/v1/orchestrators", orchestrators_router(engine.clone()))
         .nest("/api/v1/events", events_router(engine.clone()))
+        .nest("/api/v1/fleet-events", fleet_events_router(engine.clone()))
+        .nest("/api/v1/swarm", swarm_router(engine.clone()))
         .nest("/api/brain", brain_router(brain, embedder, sync))
         .merge(info_router(info, engine.store.clone()))
         .layer(CorsLayer::permissive());

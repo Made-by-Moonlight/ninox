@@ -498,6 +498,17 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 
+    /// Requests answered at or after `since_ms`, newest answer first.
+    pub fn answered_user_requests(&self, since_ms: i64) -> Result<Vec<UserRequestRow>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {USER_REQUEST_COLS} FROM user_requests
+             WHERE status=?1 AND answered_at >= ?2 ORDER BY answered_at DESC, id"
+        ))?;
+        let rows = stmt.query_map(params![UserRequestStatus::Answered.as_str(), since_ms], user_request_from_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+    }
+
     /// Rows a fleet-recovery briefing should still mention: still `Pending`,
     /// or `Answered` but not yet delivered to the requester by any channel
     /// (`answer_delivered_at IS NULL`) — e.g. a sync `ask`/`wait` whose

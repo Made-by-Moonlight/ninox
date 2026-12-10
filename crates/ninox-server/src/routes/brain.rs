@@ -143,7 +143,7 @@ mod tests {
         );
         store.put(MANIFEST_KEY, manifest.to_bytes().unwrap()).await.unwrap();
 
-        let cfg = SyncToml { remote: "s3://b/p".into(), endpoint: None, region: None, cache_ttl_secs: 0 };
+        let cfg = SyncToml { remote: "s3://b/p".into(), endpoint: None, region: None, cache_ttl_secs: 0, wiki_pages: true };
         let sync = Arc::new(BrainSync::new(dir.path().to_path_buf(), cfg, store));
         let state = BrainState { brain, embedder: None, sync: Some(sync) };
 
@@ -162,7 +162,7 @@ mod tests {
 
         let store = Arc::new(InMemoryRemoteStore::default());
         store.fail_all.store(true, std::sync::atomic::Ordering::SeqCst);
-        let cfg = SyncToml { remote: "s3://b/p".into(), endpoint: None, region: None, cache_ttl_secs: 0 };
+        let cfg = SyncToml { remote: "s3://b/p".into(), endpoint: None, region: None, cache_ttl_secs: 0, wiki_pages: true };
         let sync = Arc::new(BrainSync::new(dir.path().to_path_buf(), cfg, store));
         let state = BrainState { brain, embedder: None, sync: Some(sync) };
 

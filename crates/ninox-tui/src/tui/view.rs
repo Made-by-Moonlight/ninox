@@ -6,7 +6,7 @@
 
 use ninox_core::types::{ActivityState, GateCheck, SessionStatus, UserRequestMode};
 use ninox_overview::islands::{Island, IslandKey};
-use ninox_overview::status::{classify_member, MemberStatus};
+use ninox_overview::status::MemberStatus;
 use ratatui::{
     layout::{Alignment, Rect},
     style::{Color, Modifier, Style},
@@ -773,7 +773,27 @@ fn draw_side_item(f: &mut Frame, st: &TuiState, lay: &Layout, side: Rect, area: 
         SideItem::Heading(Section::Standalone) => {
             Line::from(Span::styled("STANDALONE", Style::default().fg(p.faint).add_modifier(Modifier::BOLD)))
         }
+        SideItem::Machine(m) => machine_line(st, m),
+        SideItem::Folded { done, stopped, .. } => {
+            let parts: Vec<String> =
+                [(*done, "done"), (*stopped, "ended")].iter().filter(|(n, _)| *n > 0).map(|(n, w)| format!("{n} {w}")).collect();
+            Line::from(Span::styled(format!("    ▸ {}", parts.join(" · ")), Style::default().fg(p.faint)))
+        }
         SideItem::More(n) => Line::from(Span::styled(format!("  + {n} more · g to find"), Style::default().fg(p.faint))),
+        SideItem::Status(row) => {
+            let Some(r) = st.rows.get(*row) else { return };
+            let selected = *row == st.selected && !st.cursor_pinned();
+            if selected {
+                fill(f, Rect { x: side.x, y, width: area.right() + 1 - side.x, height: 1 }, p.highlight);
+            }
+            let indent = if r.group.is_some() { 6 } else { 4 };
+            let line = ninox_core::status_line::session_status_line(&r.session, st.session_tasks.get(r.id()), st.now_ms);
+            let fg = if selected { p.ink_2 } else { p.faint };
+            Line::from(vec![
+                Span::raw(" ".repeat(indent)),
+                Span::styled(truncate(&line.text, w.saturating_sub(indent + 1)), Style::default().fg(fg)),
+            ])
+        }
         SideItem::Group(g) => {
             let folded = st.collapsed.contains(g);
             let left = vec![
@@ -1208,7 +1228,7 @@ fn fleet_footer_hints(st: &TuiState) -> Vec<(String, &'static str)> {
 
 fn draw_fleet(f: &mut Frame, st: &TuiState, lay: &Layout) {
     let Some(fl) = &lay.fleet else { return };
-    draw_fleet_tree(f, st, fl.tree);
+    draw_fleet_tree(f, st, lay, fl.tree);
     draw_fleet_toolbar(f, st, fl.toolbar);
     if st.rows.is_empty() && !st.ghost_plans.is_empty() {
         draw_ghost_boxes(f, st, fl.main);
@@ -1293,7 +1313,7 @@ fn draw_reply_strip(f: &mut Frame, st: &TuiState, area: Rect) {
     f.render_widget(Paragraph::new(spread(left, hint, area.width as usize)), area);
 }
 
-/// Who a relay went to, as the board words it: "Bellhop (its orchestrator)".
+/// Who a relay went to, as the board words it: "Widgets (its orchestrator)".
 fn relay_target(st: &TuiState, id: &str) -> (String, &'static str) {
     match st.rows.iter().find(|r| r.id() == id) {
         Some(r) => (r.session.name.clone(), if r.is_orchestrator { "its orchestrator" } else { "worker" }),
@@ -1464,6 +1484,9 @@ fn fleet_toolbar_line(st: &TuiState, width: u16) -> Line<'static> {
         fields.insert(1, vec![Span::styled(" · machine: ", Style::default().fg(p.faint)), Span::styled(machine, Style::default().fg(p.working))]);
     }
     let mut spans = vec![Span::styled("● ", Style::default().fg(dot_color))];
+    if st.show_archived {
+        spans.push(Span::styled("ARCHIVED (H back · Z revive) ", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)));
+    }
     for fd in fields {
         if spans_width(&spans) + spans_width(&fd) > w {
             break;
@@ -1494,99 +1517,43 @@ fn fleet_toolbar_line(st: &TuiState, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The Fleet tab's own tree: a pinned Needs-you block, sessions grouped by
-/// machine, finished workers folded — hidden entirely rather than shown
-/// (`[`, `layout::fleet`'s `area.width == 0`) when collapsed. Its border
-/// turns teal while it holds `main_focus`, dim otherwise — the Fleet tab's
-/// visible focus indicator (final review: "the other panes dimmed").
-fn draw_fleet_tree(f: &mut Frame, st: &TuiState, area: Rect) {
+/// The Fleet tab's tree: the session screen's sidebar (`draw_sidebar`),
+/// with a rule on its right edge that turns teal while the tree holds
+/// `main_focus`. Hidden entirely (`[`) when its width is 0.
+fn draw_fleet_tree(f: &mut Frame, st: &TuiState, lay: &Layout, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
     let p = &st.palette;
-    let needs = st.needs_rows();
-    // A group is its orchestrator; a sub-orchestrator's group folds with
-    // the island it sits in (keyed by the top orchestrator), like the grid.
-    let fold = |group: Option<&str>| match group {
-        Some(g) => {
-            let key = ninox_overview::nav::owning_island(&st.fleet.islands, g)
-                .unwrap_or_else(|| ninox_overview::islands::IslandKey::Root(g.to_string()));
-            st.fleet.island_fold_expanded(&key)
-        }
-        None => st.fleet.fold_expanded,
-    };
-    let rows = fleet::tree_rows(&st.rows, &needs, &fold);
-    let selected = st.selected_id();
-    st.chip_scratch.borrow_mut().clear();
-    let lines: Vec<Line> = rows.iter().map(|row| tree_line(st, row, selected.as_deref())).collect();
-    super::pr_chips::register(st, &lines, Rect { width: area.width.saturating_sub(1), ..area }, false);
-    let border_color = if st.fleet.main_focus == fleet::FleetFocus::Tree { p.working } else { p.rule };
-    let block = Block::default().borders(Borders::RIGHT).border_style(Style::default().fg(border_color));
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    if st.rows.is_empty() {
+        fill(f, area, p.paper_2);
+    } else {
+        draw_sidebar(f, st, lay);
+    }
+    if lay.fleet.as_ref().is_some_and(|fl| fl.main.width > 0) {
+        let color = if st.fleet.main_focus == fleet::FleetFocus::Tree { p.working } else { p.rule };
+        let rule = Rect { x: area.right() - 1, width: 1, ..area };
+        let bar = vec![Line::from(Span::styled("│", Style::default().fg(color))); rule.height as usize];
+        f.render_widget(Paragraph::new(bar).style(Style::default().bg(p.paper)), rule);
+    }
 }
 
-fn tree_line(st: &TuiState, row: &fleet::TreeRow, selected: Option<&str>) -> Line<'static> {
+fn machine_line(st: &TuiState, machine: &Option<String>) -> Line<'static> {
     let p = &st.palette;
-    match row {
-        fleet::TreeRow::NeedsYouHeading => {
-            Line::from(Span::styled("NEEDS YOU", Style::default().fg(p.accent).add_modifier(Modifier::BOLD)))
-        }
-        fleet::TreeRow::MachineHeading(None) => Line::from(Span::styled("this machine", Style::default().fg(p.faint))),
-        fleet::TreeRow::MachineHeading(Some(id)) => {
-            let remote = st.remote_rows.iter().find(|r| &r.id == id);
-            let label = remote.map(|r| r.label.clone()).unwrap_or_else(|| id.clone());
-            let (word, color) = match remote.and_then(|r| r.health) {
-                Some(ninox_core::types::MachineHealth::Connected) | None => ("connected", p.working),
-                Some(ninox_core::types::MachineHealth::Reconnecting) => ("reconnecting", p.review),
-                Some(ninox_core::types::MachineHealth::Unreachable) => ("unreachable", p.ci_failed),
-            };
-            Line::from(vec![
-                Span::styled(format!("⌁ {label} "), Style::default().fg(p.ink_2)),
-                Span::styled("● ", Style::default().fg(color)),
-                Span::styled(word, Style::default().fg(p.faint)),
-            ])
-        }
-        fleet::TreeRow::Needs(i) | fleet::TreeRow::Orchestrator(i) | fleet::TreeRow::Worker(i) | fleet::TreeRow::Standalone(i) => {
-            let Some(r) = st.rows.get(*i) else { return Line::default() };
-            let sel_mod = if selected == Some(r.id()) { Modifier::REVERSED } else { Modifier::empty() };
-            let indent = if matches!(row, fleet::TreeRow::Worker(_)) { "  " } else { "" };
-            let is_orch = matches!(row, fleet::TreeRow::Orchestrator(_));
-            let is_open = is_orch && st.fleet.nav.open.as_ref() == Some(&IslandKey::Root(r.id().to_string()));
-            let caret = if is_orch { if is_open { "▾ " } else { "▸ " } } else { "" };
-            let status = classify_member(&r.session, false);
-            let dot_color = fleet::member_status_color(status, p);
-            let tag = fleet::member_tag(status, r, p).filter(|_| !super::pr_chips::replaces_pr_tag(r));
-            let mut spans = vec![
-                Span::styled(indent, Style::default().add_modifier(sel_mod)),
-                Span::styled(caret, Style::default().fg(p.faint).add_modifier(sel_mod)),
-                Span::styled("● ", Style::default().fg(dot_color).add_modifier(sel_mod)),
-                Span::styled(r.session.name.clone(), Style::default().fg(p.ink).add_modifier(sel_mod)),
-            ];
-            if let Some((text, color)) = tag {
-                spans.push(Span::styled(text, Style::default().fg(color).add_modifier(sel_mod)));
-            }
-            let used: usize = spans.iter().map(|s| s.content.width()).sum();
-            let tree_w = st.layout.fleet.as_ref().map_or(30, |f| f.tree.width as usize).saturating_sub(1);
-            spans.extend(super::pr_chips::spans(st, r, 1, sel_mod, tree_w.saturating_sub(used)));
-            if is_orch {
-                let count = st.rows.iter().filter(|w| w.group.as_deref() == Some(r.id()) && !w.is_orchestrator).count();
-                if count > 0 {
-                    spans.push(Span::styled(format!(" {count}"), Style::default().fg(p.faint).add_modifier(sel_mod)));
-                }
-            }
-            Line::from(spans)
-        }
-        fleet::TreeRow::Folded { done, stopped } => {
-            let mut parts = Vec::new();
-            if *done > 0 {
-                parts.push(format!("{done} done"));
-            }
-            if *stopped > 0 {
-                parts.push(format!("{stopped} stopped"));
-            }
-            Line::from(Span::styled(format!("  ▸ {}", parts.join(" · ")), Style::default().fg(p.faint)))
-        }
-    }
+    let Some(id) = machine else { return Line::from(Span::styled("this machine", Style::default().fg(p.faint))) };
+    let remote = st.remote_rows.iter().find(|r| &r.id == id);
+    let label = remote.map(|r| r.label.clone()).unwrap_or_else(|| id.clone());
+    let (word, color) = match remote.and_then(|r| r.health) {
+        Some(ninox_core::types::MachineHealth::Connected) | None => ("connected", p.working),
+        Some(ninox_core::types::MachineHealth::Reconnecting) => ("reconnecting", p.review),
+        Some(ninox_core::types::MachineHealth::Unreachable) => ("unreachable", p.ci_failed),
+        Some(ninox_core::types::MachineHealth::NeedsRepair) => ("needs repair", p.ci_failed),
+    };
+    Line::from(vec![
+        Span::styled(format!("⌁ {label} "), Style::default().fg(p.ink_2)),
+        Span::styled("● ", Style::default().fg(color)),
+        Span::styled(word, Style::default().fg(p.faint)),
+    ])
 }
 
 /// One island's body lines (everything inside its border): the title line,
@@ -1655,12 +1622,12 @@ fn island_rows(st: &TuiState, island: &Island, width: usize) -> Vec<Line<'static
         others.into_iter().partition(|m| matches!(m.status, MemberStatus::Done | MemberStatus::Stopped));
     let expanded = st.fleet.island_fold_expanded(&island.key);
     for m in &visible {
-        lines.push(member_row_line(st, m, false));
+        lines.push(member_row_line(st, m, false, width));
     }
     if !folded.is_empty() {
         if expanded {
             for m in &folded {
-                lines.push(member_row_line(st, m, false));
+                lines.push(member_row_line(st, m, false, width));
             }
         } else {
             let done = folded.iter().filter(|m| m.status == MemberStatus::Done).count();
@@ -1680,7 +1647,7 @@ fn island_rows(st: &TuiState, island: &Island, width: usize) -> Vec<Line<'static
     lines
 }
 
-fn member_row_line(st: &TuiState, m: &ninox_overview::islands::IslandMember, is_last: bool) -> Line<'static> {
+fn member_row_line(st: &TuiState, m: &ninox_overview::islands::IslandMember, is_last: bool, width: usize) -> Line<'static> {
     let p = &st.palette;
     let rail = if is_last { "└ " } else { "├ " };
     let row = st.rows.iter().find(|r| r.id() == m.id);
@@ -1702,6 +1669,23 @@ fn member_row_line(st: &TuiState, m: &ninox_overview::islands::IslandMember, is_
     if let Some(r) = row {
         spans.extend(super::pr_chips::spans(st, r, 1, Modifier::empty(), MEMBER_CHIP_BUDGET));
     }
+    if let Some(r) = row.filter(|r| !r.session.status.is_terminal()) {
+        // The row has no spare line (island heights are a function of the
+        // island alone), so the status line takes whatever width is left.
+        const GAP: usize = 2;
+        let used: usize = spans.iter().map(|s| s.content.width()).sum();
+        let room = width.saturating_sub(used + GAP);
+        if room >= 12 {
+            let line = ninox_core::status_line::session_status_line(&r.session, st.session_tasks.get(r.id()), st.now_ms);
+            let color = match line.kind {
+                ninox_core::status_line::StatusLineKind::Blocked => p.accent,
+                ninox_core::status_line::StatusLineKind::None => p.faint,
+                _ => p.ink_2,
+            };
+            spans.push(Span::raw(" ".repeat(GAP)));
+            spans.push(Span::styled(truncate(&line.text, room), Style::default().fg(color)));
+        }
+    }
     Line::from(spans)
 }
 
@@ -1712,6 +1696,7 @@ fn remote_band_line(st: &TuiState, machine: &ninox_overview::islands::IslandMach
         Some(ninox_core::types::MachineHealth::Connected) | None => ("connected", p.working),
         Some(ninox_core::types::MachineHealth::Reconnecting) => ("reconnecting", p.review),
         Some(ninox_core::types::MachineHealth::Unreachable) => ("unreachable", p.ci_failed),
+        Some(ninox_core::types::MachineHealth::NeedsRepair) => ("needs repair", p.ci_failed),
     };
     Line::from(vec![
         Span::styled(format!("⌁ REMOTE {label} "), Style::default().fg(p.ink_2)),
@@ -1725,7 +1710,17 @@ fn draw_island_box(f: &mut Frame, st: &TuiState, area: Rect, island: &Island) {
     let selected = st.fleet.nav.selected_island.as_ref() == Some(&island.key);
     let is_remote = island.machine.is_some();
     let border_color = if selected { p.working } else if is_remote { p.ink_2 } else { p.rule };
-    let block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(border_color));
+    let mut block = Block::default().borders(Borders::ALL).border_style(Style::default().fg(border_color));
+    if let Some(info) = island.root.as_ref().and_then(|r| st.archived_info.get(r)) {
+        let when = ninox_core::fleet::format_local(info.archived_at);
+        let workers = format!("{} worker{}", info.workers, if info.workers == 1 { "" } else { "s" });
+        let summary = info.summary.as_deref().map(|s| format!(" · {s}")).unwrap_or_default();
+        let room = (area.width as usize).saturating_sub(4);
+        block = block.title(Span::styled(
+            truncate(&format!(" archived {when} · {workers}{summary} "), room),
+            Style::default().fg(p.faint),
+        ));
+    }
     let inner = block.inner(area);
     f.render_widget(block, area);
     let mut lines = Vec::new();
@@ -1911,7 +1906,7 @@ fn draw_fleet_opened(f: &mut Frame, st: &TuiState, area: Rect, key: &IslandKey) 
     let Some(island) = st.fleet.islands.iter().find(|i| &i.key == key) else {
         return;
     };
-    let breadcrumb = Line::from(vec![
+    let mut crumbs = vec![
         Span::styled("Fleet", Style::default().fg(p.ink_2)),
         Span::styled(" › ", Style::default().fg(p.faint)),
         Span::styled(truncate(&island.name, 40), Style::default().fg(p.ink).add_modifier(Modifier::BOLD)),
@@ -1919,7 +1914,14 @@ fn draw_fleet_opened(f: &mut Frame, st: &TuiState, area: Rect, key: &IslandKey) 
             format!("  ·  {} active · {} done · {} stopped", island.summary.active(), island.summary.done, island.summary.stopped),
             Style::default().fg(p.faint),
         ),
-    ]);
+    ];
+    if let Some(info) = island.root.as_ref().and_then(|r| st.archived_info.get(r)) {
+        crumbs.push(Span::styled(
+            format!("  ·  Archived {} (read-only)", ninox_core::fleet::format_local(info.archived_at)),
+            Style::default().fg(p.working).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let breadcrumb = Line::from(crumbs);
     f.render_widget(Paragraph::new(breadcrumb), Rect { height: 1.min(area.height), ..area });
     let body = Rect { y: area.y + 1, height: area.height.saturating_sub(1), ..area };
     if body.width == 0 || body.height == 0 {
@@ -2298,6 +2300,7 @@ fn machine_health_dot(h: ninox_core::types::MachineHealth, p: &Palette) -> (&'st
         MachineHealth::Connected => ("●", p.working),
         MachineHealth::Reconnecting => ("●", p.review),
         MachineHealth::Unreachable => ("●", p.ci_failed),
+        MachineHealth::NeedsRepair => ("●", p.ci_failed),
     }
 }
 
@@ -2355,7 +2358,7 @@ fn draw_remotes(f: &mut Frame, st: &TuiState, lay: &Layout) {
     }
 }
 
-/// The Remotes tab's `W` panel (MLOPS-5418): a read-only list of leftover
+/// The Remotes tab's `W` panel: a read-only list of leftover
 /// agent worktrees, rendered beside the remote-machines list rather than
 /// replacing it. See `workspaces_panel::collect` for how rows are built.
 fn draw_workspaces_panel(f: &mut Frame, st: &TuiState, area: Rect) {
@@ -3497,6 +3500,9 @@ fn draw_modal(f: &mut Frame, area: Rect, st: &TuiState, lay: &Layout, modal: &Mo
             let all_label = st.confirm_all_label(pending);
             let (r, yes, no, all) = super::layout::confirm_rects(area, q.width().max(detail.width()) as u16, all_label);
             let title = match pending {
+                Pending::Archive { stop: true, .. } => "stop and archive",
+                Pending::Archive { .. } => "archive",
+                Pending::Revive(_) => "revive",
                 Pending::Kill(_) => "kill",
                 Pending::Remove(_) => "remove",
                 Pending::Reap(_) => "reap",
@@ -3697,7 +3703,8 @@ fn draw_modal(f: &mut Frame, area: Rect, st: &TuiState, lay: &Layout, modal: &Mo
             let label_w = visible_fields.iter().map(|(_, fd)| fd.label.width()).max().unwrap_or(0) + 1;
             // Capped at 90 cols — matching the GUI's fixed 500px dialog
             // width, this would otherwise stretch to 2/3 of a wide terminal.
-            let r = centered(area, (area.width * 2 / 3).clamp(50, 90), visible_fields.len() as u16 + 6);
+            let hint = crate::tui::spawn::workspace_hint(form);
+            let r = centered(area, (area.width * 2 / 3).clamp(50, 90), visible_fields.len() as u16 + 6 + hint.is_some() as u16);
             let mut lines: Vec<Line> = Vec::new();
             for (i, fd) in &visible_fields {
                 let sel = *i == form.focus;
@@ -3748,6 +3755,9 @@ fn draw_modal(f: &mut Frame, area: Rect, st: &TuiState, lay: &Layout, modal: &Mo
                     }
                 }
                 lines.push(Line::from(spans));
+                if let (true, Some(h)) = (sel, &hint) {
+                    lines.push(Line::from(Span::styled(format!("  {:<label_w$}{h}", ""), dim)));
+                }
             }
             lines.push(Line::from(Span::styled(format!("  {}", model_line(form)), dim)));
             lines.push(Line::from(""));
@@ -4039,7 +4049,7 @@ mod tests {
     fn chip_fixture(view: View) -> TuiState {
         use ninox_core::session_prs::{PrState, SessionPr};
         let pr = |n, state| SessionPr {
-            repo: "o/bellhop".into(), number: n, url: format!("https://github.com/o/bellhop/pull/{n}"), title: String::new(),
+            repo: "o/widgets".into(), number: n, url: format!("https://github.com/o/widgets/pull/{n}"), title: String::new(),
             state, draft: false, ci: ninox_core::pr_events::CiVerdict::Passed, passing: 1, failing: 0, pending: 0,
             changes_requested: false, approved: false, tracked: false,
         };
@@ -4060,6 +4070,59 @@ mod tests {
         }
     }
 
+    fn archive_fixture(archived: bool) -> TuiState {
+        use ninox_core::types::SessionStatus;
+        let mut rows = Vec::new();
+        for (id, orch, status) in [
+            ("billing-orch", true, SessionStatus::Terminated),
+            ("billing-w1", false, SessionStatus::Done),
+            ("billing-w2", false, SessionStatus::Terminated),
+        ] {
+            let mut row = Row::test_row(id);
+            row.is_orchestrator = orch;
+            row.group = Some("billing-orch".into());
+            row.session.status = status;
+            row.session.orchestrator_id = (!orch).then(|| "billing-orch".to_string());
+            row.session.summary = orch.then(|| "finished the billing refactor".to_string());
+            rows.push(row);
+        }
+        let mut st = TuiState { rows, view: View::Fleet, show_archived: archived, ..Default::default() };
+        if archived {
+            st.archived_info.insert(
+                "billing-orch".into(),
+                crate::tui::state::ArchivedInfo { archived_at: 1_796_133_940_462, workers: 2, summary: Some("finished the billing refactor".into()) },
+            );
+        }
+        st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
+        st
+    }
+
+    #[test]
+    fn archived_fleet_frames() {
+        let st = archive_fixture(false);
+        dump("tui-archive-1-active", &render(&st, 100, 22));
+
+        let st = archive_fixture(true);
+        let out = render(&st, 100, 22);
+        dump("tui-archive-2-archived-view", &out);
+        assert!(out.contains("archived 20") && out.contains("2 workers"), "the island box names when it was archived:\n{out}");
+        assert!(out.contains("ARCHIVED (H back"), "{out}");
+
+        let mut st = archive_fixture(false);
+        st.modal = Some(crate::tui::state::Modal::Confirm(crate::tui::state::Pending::Archive {
+            id: "billing-orch".into(),
+            stop: true,
+            detail: "stops 2 live: billing-w1, billing-w2 · open PRs stay tracked: widgets#1466".into(),
+        }));
+        let out = render(&st, 100, 22);
+        dump("tui-archive-3-confirm", &out);
+        assert!(out.contains("Stop and archive"), "{out}");
+
+        let mut st = archive_fixture(true);
+        st.modal = Some(crate::tui::state::Modal::Confirm(crate::tui::state::Pending::Revive("billing-orch".into())));
+        dump("tui-archive-4-revive-confirm", &render(&st, 100, 22));
+    }
+
     fn click_at(st: &mut TuiState, x: u16, y: u16) -> crate::tui::state::Action {
         use crate::tui::state::handle_mouse;
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -4072,13 +4135,13 @@ mod tests {
         let mut st = chip_fixture(View::Board);
         let out = render(&st, 160, 20);
         dump("tui-board", &out);
-        assert!(out.contains("[bellhop#1466]"), "a Board column is narrow, so the lead chip stays and +N yields:\n{out}");
+        assert!(out.contains("[widgets#1466]"), "a Board column is narrow, so the lead chip stays and +N yields:\n{out}");
         st.layout = layout::compute(ratatui::layout::Rect::new(0, 0, 160, 20), &st);
         let (rect, target) = st.chip_hits.borrow().iter().find(|(_, t)| matches!(t, crate::tui::pr_chips::ChipTarget::Open(_))).cloned().expect("an open chip");
-        assert_eq!(target, crate::tui::pr_chips::ChipTarget::Open("https://github.com/o/bellhop/pull/1466".into()));
+        assert_eq!(target, crate::tui::pr_chips::ChipTarget::Open("https://github.com/o/widgets/pull/1466".into()));
         let before = (st.kanban.col, st.kanban.row, st.selected);
         let action = click_at(&mut st, rect.x + 1, rect.y);
-        assert!(matches!(&action, crate::tui::state::Action::OpenUrl(u) if u == "https://github.com/o/bellhop/pull/1466"), "{action:?}");
+        assert!(matches!(&action, crate::tui::state::Action::OpenUrl(u) if u == "https://github.com/o/widgets/pull/1466"), "{action:?}");
         assert_eq!((st.kanban.col, st.kanban.row, st.selected), before, "the card underneath was not selected");
     }
 
@@ -4278,11 +4341,11 @@ mod tests {
         for t in ["GENERAL", "SESSIONS", "SYSTEM", "Appearance", "Agents", "Harnesses", "Messaging", "Session runtime", "Session limits", "Terminal", "Fleet", "Engine", "Version"] {
             assert!(out.contains(t), "{t} missing from the bar:\n{out}");
         }
-        assert!(out.contains("Runtime for new sessions") && out.contains("tmux"), "{out}");
+        assert!(out.contains("Runtime for new sessions") && out.contains("ptyd"), "{out}");
         assert!(!out.contains("Colours"), "another section's fields are not listed:\n{out}");
         let mut st = settings_state(SettingsSection::Runtime);
         st.settings.in_fields = true;
-        assert!(render(&st, 140, 50).contains("‹ tmux ›"), "the selected choice shows its arrows");
+        assert!(render(&st, 140, 50).contains("‹ ptyd ›"), "the selected choice shows its arrows");
     }
 
     #[test]
@@ -4937,6 +5000,34 @@ mod tests {
     }
 
     #[test]
+    fn spawn_modal_workspace_field_cycles_presets_and_shows_the_hint() {
+        use crate::tui::spawn::{self, FieldId};
+        let _iso = ninox_core::test_isolation::isolate();
+        let tmp = tempfile::Builder::new().prefix("w").rand_bytes(2).tempdir_in("/tmp").unwrap();
+        let home = tmp.path().to_path_buf();
+        let mut cfg = ninox_core::config::AppConfig::default();
+        let root = cfg.resolved_orchestrator_root();
+        for rel in ["proj/ninox", "proj/infra-notes"] {
+            let d = home.join(rel);
+            std::fs::create_dir_all(&d).unwrap();
+            cfg.spawn.add_workspace(d.to_str().unwrap(), &root).unwrap();
+        }
+        cfg.spawn.default_workspace = Some(cfg.spawn.workspaces[0].clone());
+        let mut st = st_with(&["a"]);
+        st.modal = Some(Modal::Spawn);
+        st.spawn_form = spawn::build(&cfg);
+        st.spawn_form.fields[0].value = "Standalone".to_string();
+        st.spawn_form.focus = st.spawn_form.fields.iter().position(|f| f.id == FieldId::Workspace).unwrap();
+        let out = render(&st, 120, 30);
+        dump("tui-spawn-presets-default-prefilled", &out);
+        assert!(out.contains("/proj/ninox") && out.contains("cycles 2 presets"), "{out}");
+        spawn::step(&mut st.spawn_form, false);
+        let out = render(&st, 120, 30);
+        dump("tui-spawn-presets-after-right", &out);
+        assert!(out.contains("/proj/infra-notes"), "{out}");
+    }
+
+    #[test]
     fn remove_machine_confirm_names_the_machine() {
         use crate::tui::remotes::RemoteRow;
         let mut st = TuiState {
@@ -5018,6 +5109,118 @@ mod tests {
         assert!(out.contains("ended"), "an ended worker stays visible until reaped: {out}");
         assert!(out.contains("◉1"), "the group header rolls its workers up: {out}");
         assert!(out.contains("✗ w-ci"), "a failing PR is the row's glyph when the agent reports nothing: {out}");
+    }
+
+    fn sidebar_text(out: &str, width: u16) -> Vec<String> {
+        let lines: Vec<&str> = out.lines().collect();
+        lines[2..lines.len() - 1]
+            .iter()
+            .map(|l| l.chars().take(width as usize - 1).collect::<String>().trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn live_workers_show_a_dimmed_status_line_under_their_name_in_the_sidebar() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut st = fleet_with_status_lines();
+        st.tree_collapsed = false;
+        st.focus = Focus::Pane;
+        let width = layout::sidebar_width(120);
+        let text = sidebar_text(&render(&st, 120, 40), width);
+        dump("tui-sidebar-status-lines", &text.join("\n"));
+        let at = |needle: &str| text.iter().rposition(|l| l.contains(needle)).unwrap_or_else(|| panic!("no {needle}:\n{}", text.join("\n")));
+        let ci = at("w-ci");
+        assert!(text[ci + 1].trim_start().starts_with("step 2/4"), "status under w-ci: {:?}", text[ci + 1]);
+        // Ended workers and orchestrator headers get none.
+        let ended = at("w-ended");
+        assert!(!text[ended + 1].contains("No current task"), "{:?}", text[ended + 1]);
+        let orch = at("orch with");
+        assert!(!text[orch + 1].contains("step"), "{:?}", text[orch + 1]);
+    }
+
+    #[test]
+    fn fleet_tab_and_session_screen_show_the_same_sidebar() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut st = fleet();
+        st.view = View::Fleet;
+        st.tree_collapsed = false;
+        st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
+        let width = layout::sidebar_width(120);
+        let fleet_tab = render(&st, 120, 30);
+        st.focus = Focus::Pane;
+        let session_screen = render(&st, 120, 30);
+        let (a, b) = (sidebar_text(&fleet_tab, width), sidebar_text(&session_screen, width));
+        dump("tui-sidebar-unify-fleet", &a.join("\n"));
+        dump("tui-sidebar-unify-session", &b.join("\n"));
+        assert_eq!(a, b, "one sidebar for both tabs");
+        let text = a.join("\n");
+        assert!(text.contains("⚑ NEEDS YOU"), "{text}");
+        assert!(text.contains("CI failed"), "needs-you carries its reason: {text}");
+        assert!(text.contains("#142"), "{text}");
+        assert!(text.contains("ended"), "ended workers stay inline, dimmed: {text}");
+        assert!(text.contains("w-ended"), "{text}");
+        assert!(text.contains("✉2"), "{text}");
+        assert!(text.contains("STANDALONE"), "{text}");
+    }
+
+    #[test]
+    fn folding_a_fleet_island_replaces_its_ended_workers_with_a_summary_row() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut st = fleet();
+        st.view = View::Fleet;
+        st.tree_collapsed = false;
+        st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
+        let width = layout::sidebar_width(120);
+        let tree = |st: &TuiState| sidebar_text(&render(st, 120, 30), width).join("\n");
+        assert!(tree(&st).contains("w-ended"));
+        st.toggle_group_fold("orch");
+        let folded = tree(&st);
+        assert!(!folded.contains("w-ended"), "{folded}");
+        assert!(folded.contains("▸ 1 ended"), "{folded}");
+        assert!(!st.nav_rows().contains(&3), "the folded worker is out of j/k");
+    }
+
+    #[test]
+    fn folding_away_the_selected_ended_worker_moves_the_selection_to_its_orchestrator() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut st = fleet();
+        st.view = View::Fleet;
+        st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
+        st.selected = 3;
+        st.toggle_group_fold("orch");
+        assert_eq!(st.selected, 0, "the hidden worker must not stay selected");
+        assert!(st.nav_rows().contains(&st.selected));
+    }
+
+    #[test]
+    fn clicking_a_fold_row_in_the_session_screen_keeps_the_pane_and_unfolds() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut st = fleet();
+        st.view = View::Fleet;
+        st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
+        st.toggle_group_fold("orch");
+        st.focus = Focus::Pane;
+        st.layout = layout::compute(Rect::new(0, 0, 120, 30), &st);
+        let at = st.layout.sidebar_items.iter().position(|i| matches!(i, crate::tui::state::SideItem::Folded { .. })).unwrap();
+        let list = st.layout.sidebar_list.unwrap();
+        let y = list.y + (at - st.layout.sidebar_offset) as u16;
+        click_at(&mut st, list.x + 4, y);
+        assert_eq!(st.focus, Focus::Pane, "the live session stays");
+        assert!(st.group_fold_expanded(Some("orch")), "the fold row expanded");
+    }
+
+    #[test]
+    fn folding_keeps_a_pinned_needs_you_selection() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let mut st = fleet();
+        st.view = View::Fleet;
+        st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
+        st.collapsed.insert("orch".into());
+        st.selected = 2;
+        st.selected_pinned = true;
+        assert!(!st.nav_rows().contains(&2), "only its pinned copy is on screen");
+        st.toggle_group_fold("orch");
+        assert_eq!((st.selected, st.selected_pinned), (2, true));
     }
 
     #[test]
@@ -5105,6 +5308,44 @@ mod tests {
         let out = render(&st, 220, 40);
         assert!(out.contains("orch"), "the island's own orchestrator name must appear:\n{out}");
         assert!(out.contains("with a"), "a worker name must appear in the island's member rows:\n{out}");
+    }
+
+    fn fleet_with_status_lines() -> TuiState {
+        use ninox_core::session_tasks::{TaskItem, TaskList, TaskStatus};
+        let mut st = fleet();
+        st.view = View::Fleet;
+        st.rows[1].session.activity_note = Some("[awaiting] permission: Bash `kubectl apply -f deploy.yaml`".into());
+        let items = ["Read the brief", "Write the hook", "Add tests", "Open the PR"]
+            .iter()
+            .enumerate()
+            .map(|(i, t)| TaskItem {
+                id: None,
+                text: t.to_string(),
+                status: match i { 0 => TaskStatus::Completed, 1 => TaskStatus::InProgress, _ => TaskStatus::Pending },
+            })
+            .collect();
+        st.session_tasks.insert("w-ci".into(), TaskList::from_items(items, 0));
+        st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
+        st
+    }
+
+    #[test]
+    fn fleet_island_members_show_the_status_line_after_the_name() {
+        let out = render(&fleet_with_status_lines(), 99, 40);
+        let row = |name: &str| out.lines().find(|l| l.contains(name)).unwrap_or_else(|| panic!("no {name} row:\n{out}")).to_string();
+        assert!(row("w-blocked").contains("Waiting for your approval: kubectl apply -f deploy.yaml"), "{out}");
+        assert!(row("w-ci").contains("step 2/4 · Write the hook"), "{out}");
+        if let Ok(dir) = std::env::var("NINOX_SHOT_DIR") {
+            std::fs::write(std::path::Path::new(&dir).join("fleet-status-lines-99x40.txt"), &out).unwrap();
+        }
+    }
+
+    #[test]
+    fn fleet_island_status_line_never_widens_a_row_at_narrow_widths() {
+        for w in [60u16, 80, 100] {
+            let out = render(&fleet_with_status_lines(), w, 30);
+            assert!(out.lines().all(|l| l.chars().count() <= w as usize), "{w}:\n{out}");
+        }
     }
 
     #[test]
@@ -5266,7 +5507,7 @@ mod tests {
         };
         st.rows[0].session.pr_number = Some(1466);
         st.rows[0].prs = vec![
-            pr("o/bellhop", 1466, "Spoke sizing", PrState::Open, 28, 25),
+            pr("o/widgets", 1466, "Spoke sizing", PrState::Open, 28, 25),
             pr("o/manifests", 988, "Enable eus2", PrState::Open, 3, 0),
             pr("o/manifests", 989, "Enable euc1", PrState::Merged, 3, 0),
         ];
@@ -5274,11 +5515,11 @@ mod tests {
         let out = render(&st, 200, 80);
         dump("tui-inspector", &out);
 
-        for want in ["PULL REQUEST · 3", "● bellhop#1466 Spoke sizing", "open · 28/53 checks passing",
+        for want in ["PULL REQUEST · 3", "● widgets#1466 Spoke sizing", "open · 28/53 checks passing",
                      "● manifests#988 Enable eus2", "✓ manifests#989 Enable euc1", "  merged"] {
             assert!(out.contains(want), "{want} missing:\n{out}");
         }
-        let (a, b) = (out.find("bellhop#1466").unwrap(), out.find("manifests#989").unwrap());
+        let (a, b) = (out.find("widgets#1466").unwrap(), out.find("manifests#989").unwrap());
         assert!(a < b, "open PRs come before merged ones:\n{out}");
     }
 
@@ -5316,7 +5557,7 @@ mod tests {
         let _iso = ninox_core::test_isolation::isolate();
         let mut st = inspected(crate::tui::inspector::Tab::Info);
         st.focus = Focus::Inspector;
-        st.rows[0].session.workspace_path = Some("/Users/someone/proj/ninox/.claude/worktrees/v1-mlops-5350-tui-parity-work".into());
+        st.rows[0].session.workspace_path = Some("/Users/someone/proj/ninox/.claude/worktrees/v1-proj-5350-tui-parity-work".into());
         let out = render(&st, 160, 40);
         assert!(out.contains("parity-work") && out.contains(" INSPECT ") && out.contains("info/diff"), "{out}");
         st.inspector_tab = crate::tui::inspector::Tab::Diff;
@@ -5484,12 +5725,13 @@ mod tests {
         st.rows[2].session.status = S::Done;
         st.fleet.sync(&st.rows.clone(), &std::collections::HashMap::new());
         let island = ninox_overview::nav::owning_island(&st.fleet.islands, "o2").expect("o2 sits in o1's island");
-        assert!(!render(&st, 160, 30).contains("w-done"), "folded by default");
+        assert!(render(&st, 160, 30).contains("w-done"), "expanded by default");
         st.fleet.toggle_island_fold(&island);
         st.fleet.nav.selected_island = Some(island);
         let out = render(&st, 160, 30);
-        assert!(out.contains("w-done"), "the tree follows the island's fold:\n{out}");
-        assert!(out.contains("finished: expanded"), "the toolbar reads the focused island:\n{out}");
+        assert!(!out.contains("w-done"), "the tree follows the island's fold:\n{out}");
+        assert!(out.contains("▸ 1 done"), "the folded row summarises it:\n{out}");
+        assert!(out.contains("finished: folded"), "the toolbar reads the focused island:\n{out}");
     }
 
     #[test]
@@ -5584,7 +5826,7 @@ mod tests {
         assert!(out.contains("shipped the refactor"), "missing the outcome summary:\n{out}");
     }
 
-    const LONG_ANSWER: &str = "Bellhop's dashboard work is spread over **two** sessions. I'd split the migration into one orchestrator with three workers, so each slice lands on its own.\n\n## Slices\n\n1. Map every panel's query against the old API.\n2. Port the panels to `resources`.\n\n```rust\nlet client = ResourcesClient::new(cfg);\nclient.migrate_dashboard(\"bellhop\")?;\n```\n\nNothing is spawned until you accept.";
+    const LONG_ANSWER: &str = "Widgets's dashboard work is spread over **two** sessions. I'd split the migration into one orchestrator with three workers, so each slice lands on its own.\n\n## Slices\n\n1. Map every panel's query against the old API.\n2. Port the panels to `resources`.\n\n```rust\nlet client = ResourcesClient::new(cfg);\nclient.migrate_dashboard(\"widgets\")?;\n```\n\nNothing is spawned until you accept.";
 
     fn reply_state(w_rows: &[&str]) -> TuiState {
         let mut st = st_with(w_rows);
@@ -5608,7 +5850,7 @@ mod tests {
         for (w, h) in [(120u16, 40u16), (200, 55)] {
             let mut st = reply_state(&["a"]);
             add_turn(&mut st, "Is #1099 blocked?", "No — it's waiting on review.");
-            add_turn(&mut st, "Propose how to split the bellhop migration.", LONG_ANSWER);
+            add_turn(&mut st, "Propose how to split the widgets migration.", LONG_ANSWER);
             st.fleet.reply.drawer.context_pct = Some(18.0);
 
             let out = render(&st, w, h);
@@ -5665,7 +5907,7 @@ mod tests {
         let out = render(&st, 120, 40);
 
         assert!(!out.contains("❯ Ninox prompt"), "{out}");
-        assert!(out.contains("Bellhop's dashboard work is spread over two sessions."), "{out}");
+        assert!(out.contains("Widgets's dashboard work is spread over two sessions."), "{out}");
         assert!(out.contains("/ reopen"), "{out}");
         assert!(!out.contains("open pane"), "the prompt-agent singleton is never a navigable pane: {out}");
     }
@@ -5688,7 +5930,7 @@ mod tests {
         let mut st = st_with(&[]);
         st.rows = vec![{
             let mut r = Row::test_row("orch-1");
-            r.session.name = "Bellhop api crashing".into();
+            r.session.name = "Widgets api crashing".into();
             r.is_orchestrator = true;
             r
         }];
@@ -5699,7 +5941,7 @@ mod tests {
 
         let text = |st: &TuiState| reply_conversation(st, 200).0.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
         let hhmm = ninox_ui_shared::prompt_agent::reply::format_hhmm(st.now_ms);
-        assert!(text(&st).contains(&format!("Asked Bellhop api crashing (its orchestrator) — relayed {hhmm}, waiting for its answer…")), "{}", text(&st));
+        assert!(text(&st).contains(&format!("Asked Widgets api crashing (its orchestrator) — relayed {hhmm}, waiting for its answer…")), "{}", text(&st));
         assert_eq!(st.fleet.reply.drawer.status(st.now_ms), ninox_ui_shared::prompt_agent::reply::DrawerStatus::Relaying);
 
         st.now_ms += RELAY_REPLY_GRACE_MS;
@@ -5823,7 +6065,7 @@ mod tests {
         let out = render(&st, 220, 40);
         assert!(out.contains("sort: needs-you"), "{out}");
         assert!(out.contains("view: compact"), "{out}");
-        assert!(out.contains("finished: folded"), "{out}");
+        assert!(out.contains("finished: expanded"), "{out}");
     }
 
     #[test]
@@ -6171,12 +6413,12 @@ mod tests {
         st.brain = crate::tui::brain::tests::sample();
         st.brain.entries[0].repos = vec!["ninox".to_string()]; // ptyd
         st.brain.entries[1].repos = vec!["ninox".to_string()]; // loose
-        st.brain.entries[2].repos = vec!["bellhop".to_string()]; // socket
+        st.brain.entries[2].repos = vec!["widgets".to_string()]; // socket
         st.brain.graph_mode = true;
         st.brain.graph_scope = crate::tui::brain::GraphScope::Clusters;
         let out = render(&st, 100, 30);
         assert!(out.contains("Clusters"), "{out}");
-        assert!(out.contains("ninox") && out.contains("bellhop"), "{out}");
+        assert!(out.contains("ninox") && out.contains("widgets"), "{out}");
         assert!(out.contains("▸ ninox"), "the top-ranked (highest count) row is selected by default: {out}");
     }
 
@@ -6309,7 +6551,7 @@ mod tests {
     fn sources_view_lists_every_source_and_dims_the_disabled_one() {
         for (w, h) in [(200, 55), (120, 40), (80, 24)] {
             let out = render(&sources_state(), w, h);
-            for want in ["Brain › Sources", "3 sources", "default", "LOCAL FOLDER", "team-mlops", "GITHUB WIKI", "2 to push", "research-archive (off)", "S3", "local only"] {
+            for want in ["Brain › Sources", "3 sources", "default", "LOCAL FOLDER", "team-brain", "GITHUB WIKI", "2 to push", "research-archive (off)", "S3", "local only"] {
                 assert!(out.contains(want), "{w}x{h} missing {want:?}:\n{out}");
             }
             assert!(out.contains(" SOURCES "), "the mode pill names the sub-view:\n{out}");
@@ -6331,7 +6573,7 @@ mod tests {
         for want in ["Wiki URL", "Local cache", "Pending", "2 local change(s) to push", "ambient git credentials", "e edit · s sync", "Brain rules", "everyone who uses this brain", "My override", "only on this machine"] {
             assert!(out.contains(want), "missing {want:?}:\n{out}");
         }
-        st.brain.sources.start_sync(&["team-mlops".into()]);
+        st.brain.sources.start_sync(&["team-brain".into()]);
         let out = render(&st, 80, 24);
         assert!(out.contains("syncing…"), "SYNC keeps its column beside the detail pane at 80 cols:\n{out}");
     }
@@ -6344,7 +6586,7 @@ mod tests {
         let rules_dir = tempfile::tempdir().unwrap();
         ninox_core::brain_rules::write_brain_rules(
             rules_dir.path(),
-            "MLOps knowledge: how our systems behave, decisions and why, runbooks.\n\nNo personal notes, no secrets.",
+            "Team knowledge: how our systems behave, decisions and why, runbooks.\n\nNo personal notes, no secrets.",
         )
         .unwrap();
         st.brain.sources.catalogues[1].path = rules_dir.path().to_path_buf();
@@ -6427,8 +6669,8 @@ mod tests {
     #[test]
     fn remove_source_confirm_says_the_remote_is_untouched() {
         let mut st = sources_state();
-        st.modal = Some(Modal::Confirm(Pending::RemoveBrainSource("team-mlops".into())));
+        st.modal = Some(Modal::Confirm(Pending::RemoveBrainSource("team-brain".into())));
         let out = render(&st, 120, 40);
-        assert!(out.contains("Remove brain source team-mlops?") && out.contains("remote and its local cache are not touched"), "{out}");
+        assert!(out.contains("Remove brain source team-brain?") && out.contains("remote and its local cache are not touched"), "{out}");
     }
 }

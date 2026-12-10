@@ -143,10 +143,10 @@ mod tests {
 
     #[test]
     fn fitting_drops_chips_from_the_end_until_they_fit() {
-        let prs = [pr("o/bellhop", 1466, PrState::Open), pr("o/bellhop", 1473, PrState::Open)];
+        let prs = [pr("o/widgets", 1466, PrState::Open), pr("o/widgets", 1473, PrState::Open)];
         let texts = |b| fitting("w", &prs, 1, b).into_iter().map(|c| c.0).collect::<Vec<_>>();
-        assert_eq!(texts(40), vec!["[bellhop#1466]", "[+1]"]);
-        assert_eq!(texts(16), vec!["[bellhop#1466]"]);
+        assert_eq!(texts(40), vec!["[widgets#1466]", "[+1]"]);
+        assert_eq!(texts(16), vec!["[widgets#1466]"]);
         assert!(texts(10).is_empty());
     }
 
@@ -154,14 +154,14 @@ mod tests {
     fn register_maps_chip_spans_to_screen_rects_and_hit_finds_them() {
         let st = TuiState::default();
         let mut row = Row::test_row("w1");
-        row.prs = vec![pr("o/bellhop", 1466, PrState::Open), pr("o/bellhop", 1473, PrState::Open)];
+        row.prs = vec![pr("o/widgets", 1466, PrState::Open), pr("o/widgets", 1473, PrState::Open)];
         let mut spans = vec![Span::raw("name")];
         spans.extend(super::spans(&st, &row, 1, Modifier::empty(), 40));
         let lines = vec![Line::from("header"), Line::from(spans)];
         register(&st, &lines, Rect { x: 10, y: 5, width: 40, height: 4 }, false);
-        // "name" 4 cells, then a space, then "[bellhop#1466]" (14 cells) at x=15, y=6.
-        assert_eq!(hit(&st, 15, 6), Some(ChipTarget::Open("https://github.com/o/bellhop/pull/1466".into())));
-        assert_eq!(hit(&st, 28, 6), Some(ChipTarget::Open("https://github.com/o/bellhop/pull/1466".into())));
+        // "name" 4 cells, then a space, then "[widgets#1466]" (14 cells) at x=15, y=6.
+        assert_eq!(hit(&st, 15, 6), Some(ChipTarget::Open("https://github.com/o/widgets/pull/1466".into())));
+        assert_eq!(hit(&st, 28, 6), Some(ChipTarget::Open("https://github.com/o/widgets/pull/1466".into())));
         assert_eq!(hit(&st, 30, 6), Some(ChipTarget::More("w1".into())));
         assert_eq!(hit(&st, 12, 6), None, "the name is not a chip");
         assert_eq!(hit(&st, 15, 5), None, "another line");

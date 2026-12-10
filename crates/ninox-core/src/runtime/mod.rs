@@ -22,6 +22,7 @@
 pub mod acp_backend;
 pub(crate) mod process;
 pub(crate) mod prompt;
+pub(crate) use prompt::IDLE_WAKE_NUDGE;
 pub mod ptyd_backend;
 pub mod remote_backend;
 pub mod tmux_backend;
@@ -52,16 +53,15 @@ pub use tmux_backend::TmuxBackend;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Backend {
-    /// `ninox-ptyd`: Ninox's own PTY host. Opt-in until the desktop app has
-    /// been proven on it.
-    Ptyd,
-    /// The private `-L ninox` tmux server.
+    /// `ninox-ptyd`: Ninox's own PTY host. The default.
     #[default]
+    Ptyd,
+    /// The private `-L ninox` tmux server. Opt-in; also still hosts any
+    /// live sessions created before ptyd became the default.
     Tmux,
     /// A direct Agent Client Protocol connection to a harness with ACP
     /// support, native (`opencode acp`) or via an adapter subprocess (Codex's
-    /// `codex-acp`, Pi's `pi-acp`) — see
-    /// `docs/superpowers/specs/2026-10-21-cross-harness-messaging-design.md`.
+    /// `codex-acp`, Pi's `pi-acp`).
     /// Deliberately **not** in [`Backend::ALL`]: unlike Tmux/Ptyd this isn't
     /// a general "where do new sessions go" choice — it only applies to
     /// ACP-capable harnesses, and `Runtime` (the tmux/ptyd dispatcher used
@@ -69,14 +69,13 @@ pub enum Backend {
     /// That per-harness spawn routing and `ninox-server` connection
     /// ownership is the follow-on this backend unblocks, not part of it.
     Acp,
-    /// An SSH-connected remote machine (`Session::machine_id: Some(_)`) —
-    /// see `docs/superpowers/specs/2026-10-05-remote-sessions-design.md`.
+    /// An SSH-connected remote machine (`Session::machine_id: Some(_)`).
     /// Phase 1 only: [`RemoteBackend`] has no working transport yet.
     Remote,
 }
 
 impl Backend {
-    pub const ALL: [Backend; 2] = [Backend::Tmux, Backend::Ptyd];
+    pub const ALL: [Backend; 2] = [Backend::Ptyd, Backend::Tmux];
 
     /// One line on what this runtime does, for the settings card.
     pub fn description(&self) -> &'static str {
@@ -531,6 +530,9 @@ impl Runtime {
         if self.tmux.has_session(id).await {
             return Liveness::Live;
         }
+        if crate::tmux::live_server_unreachable() {
+            return Liveness::Unknown;
+        }
         match &self.ptyd {
             // Asked after the lookups, so a host that dropped out mid-check
             // also reads as unknown.
@@ -740,6 +742,7 @@ pub async fn read_screen(id: &str, lines: Option<usize>, ansi: bool) -> Result<S
 }
 
 pub async fn send_keys(id: &str, text: &str) -> Result<()> {
+    crate::prompt_anchor::record_injection_best_effort(id, text);
     Runtime::current().for_session(id).await.send_keys(id, text).await
 }
 

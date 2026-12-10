@@ -110,10 +110,16 @@ impl FleetSnapshot {
         let sessions = store.list_sessions()?;
         let orchestrators: HashSet<String> = store.list_orchestrators()?.into_iter().map(|o| o.id).collect();
         let mut records = store.fleet_records()?;
+        let archived: HashSet<String> = store.archived_tree_ids()?;
         let mut members = Vec::with_capacity(sessions.len());
         for session in &sessions {
             let session = session.clone();
-            // The prompt-agent singleton (MLOPS-5415) is never a fleet
+            // An archived fleet is out of the main views, fleet recovery and
+            // every count built from this snapshot.
+            if archived.contains(&session.id) || session.orchestrator_id.as_ref().is_some_and(|o| archived.contains(o)) {
+                continue;
+            }
+            // The prompt-agent singleton is never a fleet
             // member: no island, no Board row, no needs-you contribution.
             // It still lives in the store and answers to `ninox
             // list`/`ninox connect` directly. See
@@ -137,8 +143,20 @@ impl FleetSnapshot {
                 anomalies: Vec::new(),
             });
         }
-        let mut snapshot = Self::assemble(members, store.open_work_requests(None)?, store.list_recoveries()?, now);
-        snapshot.open_user_requests = store.unresolved_user_requests_for_briefing(None)?;
+        let requests = store.open_work_requests(None)?
+            .into_iter()
+            .filter(|r| !r.orchestrator_id.as_ref().is_some_and(|o| archived.contains(o)))
+            .collect();
+        let recoveries = store.list_recoveries()?.into_iter().filter(|r| !archived.contains(&r.orchestrator_id)).collect();
+        let mut snapshot = Self::assemble(members, requests, recoveries, now);
+        let hidden: HashSet<&str> = sessions.iter()
+            .filter(|s| archived.contains(&s.id) || s.orchestrator_id.as_ref().is_some_and(|o| archived.contains(o)))
+            .map(|s| s.id.as_str())
+            .collect();
+        snapshot.open_user_requests = store.unresolved_user_requests_for_briefing(None)?
+            .into_iter()
+            .filter(|r| !hidden.contains(r.requester_session_id.as_str()))
+            .collect();
         Ok(snapshot)
     }
 

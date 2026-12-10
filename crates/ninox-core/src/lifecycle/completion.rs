@@ -1,7 +1,6 @@
 //! Support for worker self-completion (`ninox complete`): the worktree
 //! safety check that gates it, success-criterion verification, and
-//! live-parent resolution for routing its completion message. See
-//! `docs/superpowers/plans/2026-10-29-mlops-5417-success-criteria.md`.
+//! live-parent resolution for routing its completion message.
 
 use std::path::Path;
 use tokio::process::Command;

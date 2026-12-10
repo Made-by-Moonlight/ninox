@@ -25,6 +25,25 @@ pub(crate) fn socket() -> &'static str {
 
 pub const TMUX_SOCKET_ENV: &str = "NINOX_TMUX_SOCKET";
 
+/// Whether the private ninox tmux server is accepting connections but this
+/// process can't use it because `tmux` isn't on its `PATH` (a GUI or launchd
+/// `PATH` often omits Homebrew). Its sessions must read as unknown, not dead.
+pub(crate) fn live_server_unreachable() -> bool {
+    let on_path = std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("tmux").is_file()));
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    !on_path && server_socket_exists(std::env::var_os("TMUX_TMPDIR").filter(|v| !v.is_empty()), uid, socket())
+}
+
+/// A listening socket, not just a file: a server killed by a reboot leaves
+/// its socket file behind, which refuses connections.
+fn server_socket_exists(tmux_tmpdir: Option<std::ffi::OsString>, uid: u32, name: &str) -> bool {
+    let dir = std::path::PathBuf::from(tmux_tmpdir.filter(|v| !v.is_empty()).unwrap_or_else(|| "/tmp".into()))
+        .join(format!("tmux-{uid}"));
+    std::os::unix::net::UnixStream::connect(dir.join(name)).is_ok()
+}
+
 fn socket_for(test_binary: bool, override_name: Option<String>) -> String {
     if test_binary {
         return "ninox-test".into();
@@ -36,17 +55,15 @@ fn socket_for(test_binary: bool, override_name: Option<String>) -> String {
 /// `target/<profile>/deps/` (e.g. `target/debug/deps/ninox_core-<hash>`),
 /// while the real `cargo build`/`cargo run` binary lives directly at
 /// `target/<profile>/<name>` with no `deps` path component. Checking for
-/// that segment, or Cargo's build/<package>/<hash>/out layout, identifies
-/// a test binary without a process-wide environment variable that could race
-/// under parallel test execution.
+/// that segment is a reliable, zero-config way to tell "am I a test binary"
+/// apart from "am I the real app" — no env var, no per-test setup required,
+/// so it can't race under parallel test execution the way a shared env var
+/// would (see `lifecycle::usage::ENV_TEST_GUARD` for a case where that
+/// exact hazard already had to be worked around once in this codebase).
 pub(crate) fn is_test_binary() -> bool {
-    cfg!(test) || std::env::current_exe()
+    std::env::current_exe()
         .ok()
-        .is_some_and(|p| {
-            p.components().any(|c| c.as_os_str() == "deps")
-                || (p.parent().is_some_and(|dir| dir.file_name().is_some_and(|name| name == "out"))
-                    && p.components().any(|c| c.as_os_str() == "build"))
-        })
+        .is_some_and(|p| p.components().any(|c| c.as_os_str() == "deps"))
 }
 
 /// Parse a `tmux -V` version string (e.g. "tmux 3.4" or "tmux 3.5a") into
@@ -269,37 +286,59 @@ async fn run_raw(args: &[&str]) -> Result<String> {
 /// first, then falls back to the default server for legacy sessions.
 async fn run_session_scoped(args: &[&str]) -> Result<String> {
     match run(args).await {
-        Err(e) if is_missing_session(&e) => run_default(args).await,
+        Err(e) if is_missing_session(&e) => run_default(args).await.map_err(|fallback| with_ninox_cause(fallback, &e)),
         other => other,
     }
 }
 
-/// Run tmux; swallow errors and return empty string on failure.
-/// Logs warnings for debugging; does not propagate errors.
-async fn run_best_effort(args: &[&str]) -> String {
-    match run(args).await {
-        Ok(result) => result,
-        Err(e) => {
-            tracing::warn!("tmux {:?} failed (ignored): {}", args, e);
-            String::new()
-        }
+/// When the default-server fallback also fails, name the ninox-server error
+/// too — otherwise only the (usually irrelevant) default-server error shows.
+/// Only a missing-session fallback is wrapped: the ninox text is itself
+/// missing-session, so wrapping any other error would make
+/// `is_missing_session` swallow a real failure (e.g. "Permission denied").
+fn with_ninox_cause(fallback: anyhow::Error, ninox: &anyhow::Error) -> anyhow::Error {
+    if is_missing_session(&fallback) {
+        anyhow::anyhow!("{fallback} (ninox server: {ninox})")
+    } else {
+        fallback
     }
+}
+
+/// Run tmux; swallow errors and return empty string on failure.
+/// A missing server is the normal idle state and is silent; any other
+/// failure logs a warning. Does not propagate errors.
+async fn run_best_effort(args: &[&str]) -> String {
+    best_effort_output("tmux", args, run(args).await)
 }
 
 /// `run_best_effort`, but against the default (non-ninox) socket — used to
 /// surface legacy sessions from pre-private-socket builds.
 async fn run_best_effort_default(args: &[&str]) -> String {
-    match run_default(args).await {
-        Ok(result) => result,
+    best_effort_output("tmux (default socket)", args, run_default(args).await)
+}
+
+fn best_effort_output(label: &str, args: &[&str], result: Result<String>) -> String {
+    match result {
+        Ok(out) => out,
+        Err(e) if is_missing_session(&e) => String::new(),
         Err(e) => {
-            tracing::warn!("tmux (default socket) {:?} failed (ignored): {}", args, e);
+            tracing::warn!("{label} {:?} failed (ignored): {}", args, e);
             String::new()
         }
     }
 }
 
+fn tmux_on_path() -> bool {
+    std::env::var_os("PATH").is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("tmux").is_file()))
+}
+
+/// A ptyd-backed install with no tmux has nothing to scan for.
+fn scan_needed(backend: crate::runtime::Backend, tmux_installed: bool) -> bool {
+    backend != crate::runtime::Backend::Ptyd || tmux_installed
+}
+
 /// `-t` value matching the session named `id` exactly. A bare name is
-/// resolved by tmux as a unique prefix (`mlops-2675` finds `mlops-2675-fix`),
+/// resolved by tmux as a unique prefix (`proj-2675` finds `proj-2675-fix`),
 /// which would let one session's lookup act on another's pane.
 fn exact_session(id: &str) -> String {
     format!("={id}")
@@ -319,32 +358,11 @@ fn shell_quote(s: &str) -> String {
 
 /// Create a detached tmux session.  Kills a stale session with the same name
 /// if one exists, then hides the status bar so the terminal widget is clean.
-/// Start fish interactively so its version managers initialize, while passing
-/// the POSIX-quoted harness command to a POSIX shell without reinterpretation.
-pub(crate) fn shell_command_args<'a>(shell: &'a str, cmd: &'a str) -> Vec<&'a str> {
-    if std::path::Path::new(shell).file_name().is_some_and(|name| name == "fish") {
-        vec![shell, "-il", "-c", "exec /bin/sh -c \"$argv[1]\"", cmd]
-    } else {
-        vec![shell, "-l", "-c", cmd]
-    }
-}
-
 pub async fn create_session(
     id:        &str,
     workspace: &str,
     cmd:       &str,
     env:       &[(&str, &str)],
-) -> Result<()> {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
-    create_session_with_shell(id, workspace, cmd, env, &shell).await
-}
-
-async fn create_session_with_shell(
-    id: &str,
-    workspace: &str,
-    cmd: &str,
-    env: &[(&str, &str)],
-    shell: &str,
 ) -> Result<()> {
     // tmux does NOT fail on a nonexistent `-c` dir (verified on 3.6a: exit 0,
     // pane silently starts in $HOME). For harnesses with cwd-scoped state —
@@ -371,16 +389,16 @@ async fn create_session_with_shell(
     // Wrap the command in a login shell so the full user PATH is available.
     // tmux sessions do not inherit shell rc files, so tools installed via
     // nvm / cargo / homebrew etc. would not be found otherwise.
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".to_string());
+    let shell_cmd = format!("{shell} -l -c {}", shell_quote(cmd));
+
     // Fix the terminal dimensions to match the canvas.  The canvas is roughly
     // (window_width - 220px sidebar) / 7.8px_per_col ≈ 135 cols on a 1280-wide
     // window.  Use 140 as a safe default; too-wide values push Claude Code's
     // centered content off-screen.
     let mut base = vec!["new-session", "-d", "-s", id, "-x", "140", "-y", "50", "-c", workspace];
     base.extend_from_slice(&extra);
-    // Multiple shell-command arguments make tmux exec the shell directly.
-    // A single string is first parsed by tmux's default shell, which may be
-    // fish and cannot parse the POSIX quoting used in worker prompts.
-    base.extend(shell_command_args(shell, cmd));
+    base.push(&shell_cmd);
 
     // A duplicate name means a LIVE tmux session already exists under this
     // id. Killing it to make room (the old behavior) silently destroys a
@@ -422,6 +440,10 @@ pub async fn list_sessions() -> Result<Vec<TmuxSession>> {
     // the rest are numeric or a `/dev/...` path).
     const SEP: &str = "|";
     let fmt = format!("#{{session_name}}{SEP}#{{session_created}}{SEP}#{{pane_pid}}{SEP}#{{pane_tty}}");
+    // Short-circuit so the config is only read when tmux is actually absent.
+    if !tmux_on_path() && !scan_needed(crate::runtime::configured_backend(), false) {
+        return Ok(Vec::new());
+    }
     let ninox_raw = run_best_effort(&["list-sessions", "-F", &fmt]).await;
     let default_raw = run_best_effort_default(&["list-sessions", "-F", &fmt]).await;
 
@@ -786,6 +808,19 @@ mod tests {
     use tokio::time::{sleep, Duration};
 
     #[test]
+    fn fallback_failure_names_the_ninox_error_without_changing_its_class() {
+        let ninox = anyhow::anyhow!("tmux [\"has-session\"] failed: can't find session: x");
+
+        let missing = with_ninox_cause(anyhow::anyhow!("no server running on /private/tmp/tmux-502/default"), &ninox);
+        assert!(missing.to_string().contains("ninox server: tmux"), "{missing}");
+        assert!(is_missing_session(&missing));
+
+        // A real failure on the default socket stays a real failure.
+        let real = with_ninox_cause(anyhow::anyhow!("error connecting to /x/default (Permission denied)"), &ninox);
+        assert!(!is_missing_session(&real), "{real}");
+    }
+
+    #[test]
     fn missing_session_covers_an_unreachable_server_socket() {
         // tmux's client-side message when the target socket file does not
         // exist ("No such file or directory") or nothing is listening on it
@@ -803,6 +838,86 @@ mod tests {
         ] {
             assert!(is_missing_session(&anyhow::anyhow!(msg)), "{msg}");
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    fn logged_by_best_effort(msg: &str) -> (String, String) {
+        let buf = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt().with_writer(buf.clone()).with_ansi(false).finish();
+        let out = tracing::subscriber::with_default(subscriber, || {
+            best_effort_output("tmux", &["list-sessions"], Err(anyhow::anyhow!(msg.to_string())))
+        });
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        (out, logged)
+    }
+
+    #[test]
+    fn best_effort_is_silent_when_no_tmux_server_is_running() {
+        for msg in [
+            "tmux [\"list-sessions\"] failed: error connecting to /private/tmp/tmux-502/default (No such file or directory)",
+            "tmux [\"list-sessions\"] failed: no server running on /private/tmp/tmux-502/default",
+            "tmux [\"list-sessions\"] failed: error connecting to /tmp/tmux-502/ninox (Connection refused)",
+        ] {
+            let (out, logged) = logged_by_best_effort(msg);
+            assert_eq!(out, "");
+            assert_eq!(logged, "", "{msg}");
+        }
+    }
+
+    #[test]
+    fn best_effort_still_warns_on_real_failures() {
+        for msg in [
+            "tmux [\"list-sessions\"] failed: error connecting to /tmp/tmux-502/default (Permission denied)",
+            "tmux [\"list-sessions\"] failed: protocol version mismatch",
+        ] {
+            let (out, logged) = logged_by_best_effort(msg);
+            assert_eq!(out, "");
+            assert!(logged.contains("WARN") && logged.contains("failed (ignored)"), "{msg}: {logged}");
+        }
+    }
+
+    #[test]
+    fn scan_is_skipped_only_for_ptyd_without_tmux() {
+        use crate::runtime::Backend::{Ptyd, Tmux};
+        assert!(!scan_needed(Ptyd, false));
+        assert!(scan_needed(Ptyd, true));
+        assert!(scan_needed(Tmux, false));
+        assert!(scan_needed(Tmux, true));
+    }
+
+    #[test]
+    fn server_socket_detection_needs_a_listening_ninox_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmpdir = Some(dir.path().as_os_str().to_owned());
+        assert!(!server_socket_exists(tmpdir.clone(), 7, "ninox"));
+        std::fs::create_dir(dir.path().join("tmux-7")).unwrap();
+        let sock = dir.path().join("tmux-7").join("ninox");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(server_socket_exists(tmpdir.clone(), 7, "ninox"));
+        assert!(!server_socket_exists(tmpdir.clone(), 8, "ninox"));
+        assert!(!server_socket_exists(tmpdir.clone(), 7, "default"), "an unrelated server doesn't count");
+        drop(listener);
+        assert!(sock.exists());
+        assert!(!server_socket_exists(tmpdir, 7, "ninox"), "a stale socket file left by a dead server doesn't count");
     }
 
     fn tmux_available() -> bool {
@@ -1244,25 +1359,6 @@ mod tests {
             sleep(Duration::from_millis(100)).await;
         }
         panic!("pane {id} never showed {needle:?}");
-    }
-
-    #[tokio::test]
-    async fn fish_login_shell_runs_posix_quoted_worker_command() {
-        if !tmux_available() || std::process::Command::new("fish").arg("--version").output().is_err() {
-            return;
-        }
-        let home = tempfile::tempdir().unwrap();
-        let config = home.path().join(".config/fish");
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("config.fish"), "if status is-interactive; set -gx NINOX_FISH_TEST ready; end\n").unwrap();
-        let id = unique_id();
-        create_session_with_shell(&id, "/tmp", "printf '%s %s\\n' \"can't stop\" \"$NINOX_FISH_TEST\"; exec cat", &[
-            ("HOME", home.path().to_str().unwrap()),
-            ("XDG_CONFIG_HOME", home.path().join(".config").to_str().unwrap()),
-        ], "fish")
-            .await.unwrap();
-        wait_for_pane_contains(&id, "can't stop ready").await;
-        kill_session(&id).await.unwrap();
     }
 
     /// A message that stays visible at a `❯` prompt after Enter (the

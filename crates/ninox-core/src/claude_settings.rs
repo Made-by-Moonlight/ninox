@@ -31,12 +31,20 @@ const NINOX_SUBCOMMANDS: &[&str] = &[
     "worker-status hook-prompt",
     "worker-status hook-needs-input",
     "worker-status hook-permission",
+    "worker-status hook-tasks",
     "inbox drain-stop",
     "inbox drain-prompt",
+    "grant drain-prompt",
+    "grant pre-tool-use",
     "identity-hook prompt",
     "identity-hook session-start",
     "session-setup",
 ];
+
+/// Subcommands earlier builds seeded and later removed. They no longer
+/// exist, so a stale hook calling one exits non-zero and blocks the event;
+/// recognising them as ninox's own lets the settings writer strip them.
+const REMOVED_NINOX_SUBCOMMANDS: &[&str] = &["grant record-prompt", "grant permission-request"];
 
 /// The orchestrator root's native-subagent guard script under `.claude/`.
 pub const SUBAGENT_BLOCKER_SCRIPT: &str = "subagent-blocker.cjs";
@@ -67,7 +75,7 @@ fn ninox_command_key(cmd: &str) -> Option<&str> {
                 .any(|h| h.script_name == script);
         return known.then_some(script);
     }
-    NINOX_SUBCOMMANDS.iter().copied().find(|sub| {
+    NINOX_SUBCOMMANDS.iter().chain(REMOVED_NINOX_SUBCOMMANDS).copied().find(|sub| {
         cmd.strip_suffix(sub)
             .and_then(|bin| bin.strip_suffix(' '))
             .is_some_and(is_ninox_bin)
@@ -513,6 +521,20 @@ mod tests {
             .flat_map(|g| g["hooks"].as_array().unwrap().iter().map(|h| h["command"].as_str().unwrap()))
             .collect();
         assert_eq!(stop, ["lint --on-stop", "'/new build/ninox' worker-status hook-stop"]);
+    }
+
+    #[test]
+    fn install_local_strips_a_hook_for_a_removed_ninox_subcommand() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(LOCAL_SETTINGS);
+        std::fs::write(&path, json!({"hooks": {"UserPromptSubmit": [{"hooks": [
+            {"type": "command", "command": "'/old/ninox' grant record-prompt"},
+            {"type": "command", "command": "my-own-hook"}
+        ]}]}}).to_string()).unwrap();
+        install_local(dir.path(), &ninox_entries("/new/ninox")).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(!after.contains("record-prompt"), "{after}");
+        assert!(after.contains("my-own-hook"), "{after}");
     }
 
     /// A tracked settings.json that already carries (some of) ninox's hooks

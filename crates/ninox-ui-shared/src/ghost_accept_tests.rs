@@ -40,7 +40,7 @@ fn section(id: &str, parent: Option<&str>, ty: &str, deps: &[&str], workspace: &
         model: None,
         brain_reads: Vec::new(),
         brain_write: None,
-        linear: Some("MLOPS-5309".into()),
+        linear: Some("PROJ-5309".into()),
     }
 }
 
@@ -130,7 +130,7 @@ async fn a_top_level_worker_is_queued_as_a_standalone_session_the_user_owns() {
         parent_id: None,
         title: None,
         sections: vec![
-            ProposalSection { name: Some("Bellhop istio charts".into()), ..section("fix", None, "Implementor", &[], ws) },
+            ProposalSection { name: Some("Widgets istio charts".into()), ..section("fix", None, "Implementor", &[], ws) },
             section("lead", None, "Orchestrator", &[], ""),
         ],
     };
@@ -142,11 +142,11 @@ async fn a_top_level_worker_is_queued_as_a_standalone_session_the_user_owns() {
 
     let report = accept(&store, &config, &id, None, None, 200).await.unwrap();
     assert_eq!(report.decided_by, USER);
-    assert!(matches!(outcome(&report, "fix"), NodeOutcome::Queued { session_id, .. } if session_id == "bellhop-istio-charts"));
+    assert!(matches!(outcome(&report, "fix"), NodeOutcome::Queued { session_id, .. } if session_id == "widgets-istio-charts"));
     assert!(matches!(outcome(&report, "lead"), NodeOutcome::Spawned { session_id } if session_id == "lead"), "the top-level Orchestrator still spawns beside it");
-    assert!(report.summary().contains("bellhop-istio-charts"), "the summary names the session: {}", report.summary());
+    assert!(report.summary().contains("widgets-istio-charts"), "the summary names the session: {}", report.summary());
 
-    let entry = store.queue_entry("bellhop-istio-charts").unwrap().expect("queued under the limit");
+    let entry = store.queue_entry("widgets-istio-charts").unwrap().expect("queued under the limit");
     let payload: crate::session_queue::QueuedLaunch = serde_json::from_str(&entry.payload).unwrap();
     match payload {
         crate::session_queue::QueuedLaunch::Standalone(l) => {
@@ -157,7 +157,7 @@ async fn a_top_level_worker_is_queued_as_a_standalone_session_the_user_owns() {
         }
         other => panic!("expected a standalone launch, got {other:?}"),
     }
-    assert!(store.get_session("bellhop-istio-charts").unwrap().is_none_or(|s| s.orchestrator_id.is_none()));
+    assert!(store.get_session("widgets-istio-charts").unwrap().is_none_or(|s| s.orchestrator_id.is_none()));
 }
 
 #[test]
@@ -293,7 +293,7 @@ fn the_brief_carries_workspace_linear_and_provenance() {
     let plan = store.get_ghost_plan(&id).unwrap().unwrap();
     let brief = node_brief(&plan, plan.node("alpha").unwrap());
     assert!(brief.starts_with("brief for alpha"));
-    assert!(brief.contains("Workspace: /repo/x") && brief.contains("Linear: MLOPS-5309") && brief.contains(&id));
+    assert!(brief.contains("Workspace: /repo/x") && brief.contains("Linear: PROJ-5309") && brief.contains(&id));
 }
 
 #[test]

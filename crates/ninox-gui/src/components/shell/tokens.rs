@@ -23,6 +23,11 @@ pub const PANEL2: Color = hex(0x171c28);
 pub const NAV_LINK:   Color = hex(0xa3aabb);
 pub const NAV_HOVER:  Color = hex(0x161b26);
 pub const NAV_ACTIVE: Color = hex(0x1b2236);
+/// The reply drawer's surface, border and scrim: lifted above `PANEL`/`BG`
+/// so the drawer reads as its own layer over the view it covers.
+pub const DRAWER_SURFACE: Color = hex(0x1d2335);
+pub const DRAWER_BORDER:  Color = hex(0x4a5580);
+pub const DRAWER_SCRIM:   Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.35 };
 pub const BORDER: Color = hex(0x242a3a);
 pub const TEXT:   Color = hex(0xe8e9ed);
 pub const DIM:    Color = hex(0x8b92a5);

@@ -38,6 +38,19 @@ pub trait RemoteStore: Send + Sync {
     /// Compare-and-swap write. `expected_etag: None` means create-only
     /// (`If-None-Match: *`). Used only for the manifest.
     async fn put_if_match(&self, key: &str, bytes: Vec<u8>, expected_etag: Option<&str>) -> Result<PutOutcome>;
+
+    /// True when the remote's readable mirror already matches `fingerprint`
+    /// (or the remote has no mirror at all, as for S3), so the caller can
+    /// skip building it.
+    async fn mirror_is_current(&self, _fingerprint: &str) -> Result<bool> {
+        Ok(true)
+    }
+
+    /// Publish the readable mirror. Only called after `mirror_is_current`
+    /// answered false.
+    async fn publish_mirror(&self, _mirror: &crate::brain_sync::wiki_mirror::Mirror) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Test double with real conditional-request semantics. `fail_all` makes

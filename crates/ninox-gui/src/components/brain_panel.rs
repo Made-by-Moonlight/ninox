@@ -3,7 +3,7 @@
 //! pane and `Message::BrainLinkClicked` — these are pure text transforms,
 //! independent of the view's visual theme, so they outlived the Field-Notes
 //! rewrite below unchanged. The List view's own rendering lives in
-//! `brain_list`; Graph and Sources are placeholders until MLOPS-5339
+//! `brain_list`; Graph and Sources are placeholders until PROJ-5339
 //! PR2/PR3 land.
 
 use iced::Element;
@@ -170,7 +170,7 @@ pub fn insert_soft_breaks(markdown: &str) -> String {
         // A `[[wikilink]]` target — copied verbatim, same reasoning as the
         // `](...)` link destination above: these are exactly the long,
         // no-whitespace ids this function would otherwise "fix" (a dated
-        // slug like `decisions/2026-10-29-mlops-5339-brain-v1-graph.md` is
+        // slug like `decisions/2026-10-29-proj-5339-brain-v1-graph.md` is
         // already over `SOFT_BREAK_RUN`), and `resolve_link` matches on the
         // exact target string, so a ZWSP inserted into it breaks the link
         // instead of just its wrapping.

@@ -2,6 +2,8 @@ use crate::{github::{GitHubClient, GithubApi}, runtime::SessionBackend, store::S
 use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{broadcast, Mutex};
 
+mod archive;
+pub use archive::{ArchiveError, ArchivePlan};
 mod delete;
 pub use delete::{undeletable_reason, DeleteOutcome, DeletePlan, DeleteTarget, WorktreeState};
 
@@ -52,6 +54,11 @@ pub enum Event {
     /// bytes. See `SessionBackend::transcript_history` for the on-load
     /// equivalent of this stream.
     SessionTranscript { session_id: SessionId, entry: crate::runtime::TranscriptEntry },
+    /// A session's mirrored task list changed (written by its `hook-tasks`
+    /// hook from another process). `status_line` is the session's status
+    /// line at emit time; it also moves with activity, which arrives as
+    /// `SessionUpdated`.
+    SessionTasks { session_id: SessionId, tasks: crate::session_tasks::TaskList, status_line: crate::status_line::StatusLine },
 }
 
 /// Which of an orchestrator's workers [`Engine::reap_workers`] acts on.
@@ -256,6 +263,10 @@ impl Engine {
 
     pub fn emit(&self, event: Event) {
         if let Event::Notification(n) = &event {
+            let archived = n.session_id.as_deref().is_some_and(|id| self.store.is_archived_session(id).unwrap_or(false));
+            if archived {
+                return;
+            }
             if let Err(e) = self.store.insert_notification(n) {
                 tracing::warn!("couldn't persist notification {}: {e}", n.id);
             }
@@ -451,6 +462,9 @@ impl Engine {
         selection:       ReapSelection<'_>,
         force:           bool,
     ) -> anyhow::Result<Vec<(String, ReapOutcome)>> {
+        if self.store.is_archived_session(orchestrator_id)? {
+            return Ok(Vec::new());
+        }
         let workers = self.plain_workers_of(orchestrator_id)?;
 
         // Explicit ids report per-id outcomes (including NotFound) in the
@@ -662,9 +676,15 @@ impl Engine {
         if is_finished(&row.status) {
             return Ok(None);
         }
+        let was_interrupted = row.status == SessionStatus::Interrupted;
         row.status      = SessionStatus::Terminated;
         row.terminal_at = Some(crate::lifecycle::poller::now_millis());
         self.store.upsert_session(&row)?;
+        // `upsert_session` logs the kill of a live row, but `Interrupted`
+        // counts as terminal there.
+        if was_interrupted {
+            self.log_killed(&row.id, "Reaped while Interrupted");
+        }
         self.emit(Event::SessionUpdated(
             row.clone(), SessionFields::STATUS | SessionFields::TERMINAL_AT,
         ));
@@ -698,6 +718,9 @@ impl Engine {
         let _ = crate::runtime::kill_session(session_id).await;
         let _ = self.acp.kill_session(session_id).await;
         if let Some(session) = row {
+            if !is_finished(&session.status) {
+                self.log_killed(session_id, &format!("Removed while {:?}", session.status));
+            }
             let cleanup = self.run_cleanup(RunCleanupArgs {
                 session: &session,
                 policy: crate::workspace::CleanupPolicy { force },
@@ -784,6 +807,15 @@ impl Engine {
         )
         .await
         .map(|_| ())
+    }
+
+    fn log_killed(&self, session_id: &str, summary: &str) {
+        let now = crate::lifecycle::poller::now_millis();
+        if let Err(e) = crate::fleet_events::emit(
+            &self.store, session_id, crate::store::FleetEventKind::Killed, summary, "", None, now,
+        ) {
+            tracing::warn!("log kill of {session_id}: {e}");
+        }
     }
 
     /// Kill the tmux session, mark it Terminated in the DB, and emit SessionUpdated.
@@ -1328,6 +1360,111 @@ done
         let after = store.get_session("s1").unwrap().unwrap();
         assert!(matches!(after.status, crate::types::SessionStatus::Done), "status must stay Done");
         assert_eq!(after.terminal_at, Some(1_000), "terminal_at must be untouched");
+    }
+
+    #[tokio::test]
+    async fn terminate_session_logs_killed_once() {
+        let _iso = crate::test_isolation::isolate();
+        let store = Arc::new(Store::open(tempdir().unwrap().keep().join("t.db")).unwrap());
+        let mut s = awaiting_review_session("s1", "orch");
+        s.status = crate::types::SessionStatus::Working;
+        store.upsert_session(&s).unwrap();
+        let engine = Engine::new(Arc::clone(&store));
+        engine.terminate_session("s1").await.unwrap();
+        engine.terminate_session("s1").await.unwrap();
+        let killed: Vec<_> = store.query_fleet_events(&Default::default()).unwrap().into_iter()
+            .filter(|e| e.kind == crate::store::FleetEventKind::Killed).collect();
+        assert_eq!(killed.len(), 1);
+        assert_eq!(killed[0].orchestrator_id.as_deref(), Some("orch"));
+    }
+
+    #[test]
+    fn a_live_row_written_as_terminated_logs_killed_once_whatever_the_cause() {
+        use crate::store::FleetEventKind::{Killed, Spawned};
+        let _iso = crate::test_isolation::isolate();
+        let store = Store::open(tempdir().unwrap().keep().join("t.db")).unwrap();
+        let mut s = awaiting_review_session("s1", "orch");
+        s.status = crate::types::SessionStatus::Working;
+        store.upsert_session(&s).unwrap();
+        s.status = crate::types::SessionStatus::Terminated;
+        store.upsert_session(&s).unwrap();
+        store.upsert_session(&s).unwrap();
+        let kinds: Vec<_> = store.query_fleet_events(&Default::default()).unwrap().iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [Killed, Spawned]);
+    }
+
+    #[test]
+    fn a_kept_worker_whose_orchestrator_was_removed_still_logs_killed_under_it() {
+        let _iso = crate::test_isolation::isolate();
+        let store = Store::open(tempdir().unwrap().keep().join("t.db")).unwrap();
+        let mut s = awaiting_review_session("s1", "orch");
+        s.status = crate::types::SessionStatus::Working;
+        store.upsert_session(&s).unwrap();
+        store.detach_from_orchestrator("s1").unwrap();
+        s.orchestrator_id = None;
+        s.status = crate::types::SessionStatus::Terminated;
+        store.upsert_session(&s).unwrap();
+        let killed: Vec<_> = store.query_fleet_events(&Default::default()).unwrap().into_iter()
+            .filter(|e| e.kind == crate::store::FleetEventKind::Killed).collect();
+        assert_eq!(killed.len(), 1);
+        assert_eq!(killed[0].orchestrator_id.as_deref(), Some("orch"));
+    }
+
+    #[test]
+    fn two_stores_terminating_the_same_row_log_killed_once() {
+        let _iso = crate::test_isolation::isolate();
+        let path = tempdir().unwrap().keep().join("t.db");
+        let a = Store::open(&path).unwrap();
+        let b = Store::open(&path).unwrap();
+        let mut s = awaiting_review_session("s1", "orch");
+        s.status = crate::types::SessionStatus::Working;
+        a.upsert_session(&s).unwrap();
+        s.status = crate::types::SessionStatus::Terminated;
+        let handles: Vec<_> = [a, b].into_iter().map(|st| {
+            let s = s.clone();
+            std::thread::spawn(move || st.upsert_session(&s).unwrap())
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        let verify = Store::open(&path).unwrap();
+        let killed = verify.query_fleet_events(&Default::default()).unwrap().into_iter()
+            .filter(|e| e.kind == crate::store::FleetEventKind::Killed).count();
+        assert_eq!(killed, 1);
+    }
+
+    #[test]
+    fn reaping_logs_killed_unless_the_worker_already_completed() {
+        use crate::store::FleetEventKind::Killed;
+        let _iso = crate::test_isolation::isolate();
+        let store = Arc::new(Store::open(tempdir().unwrap().keep().join("t.db")).unwrap());
+        let engine = Engine::new(Arc::clone(&store));
+        for (id, status) in [("done-review", crate::types::SessionStatus::AwaitingReview), ("abandoned", crate::types::SessionStatus::Interrupted)] {
+            let mut s = awaiting_review_session(id, "orch");
+            s.status = status;
+            store.upsert_session(&s).unwrap();
+            engine.mark_reaped_terminal(&s).unwrap();
+        }
+        let killed: Vec<_> = store.query_fleet_events(&Default::default()).unwrap().into_iter()
+            .filter(|e| e.kind == Killed).map(|e| e.session_id).collect();
+        assert_eq!(killed, ["abandoned"]);
+    }
+
+    #[test]
+    fn first_insert_of_a_worker_logs_spawned_but_updates_and_orchestrators_do_not() {
+        let _iso = crate::test_isolation::isolate();
+        let store = Store::open(tempdir().unwrap().keep().join("t.db")).unwrap();
+        let mut s = awaiting_review_session("s1", "orch");
+        s.status = crate::types::SessionStatus::Working;
+        store.upsert_session(&s).unwrap();
+        s.cost_usd = 1.0;
+        store.upsert_session(&s).unwrap();
+        let mut root = awaiting_review_session("orch", "orch");
+        root.orchestrator_id = None;
+        root.status = crate::types::SessionStatus::Working;
+        store.upsert_session(&root).unwrap();
+        let spawned = store.query_fleet_events(&Default::default()).unwrap();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0].session_id, "s1");
+        assert_eq!(spawned[0].kind, crate::store::FleetEventKind::Spawned);
     }
 
     fn awaiting_review_session(id: &str, orchestrator_id: &str) -> Session {

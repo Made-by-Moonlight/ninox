@@ -1,7 +1,5 @@
 //! [`SessionBackend`] for a session living on an SSH-connected remote
-//! machine (`Session::machine_id: Some(_)`) — see
-//! `docs/superpowers/specs/2026-10-05-remote-sessions-design.md`, resolved
-//! decision #2.
+//! machine (`Session::machine_id: Some(_)`).
 //!
 //! Phase 2: the SSH port-forward tunnel (`crate::remote::ensure_port_forward`)
 //! now exists, and [`list_sessions`](SessionBackend::list_sessions) is wired
@@ -34,8 +32,7 @@ use crate::types::{Session, SessionId};
 
 fn not_yet_implemented() -> anyhow::Error {
     anyhow!(
-        "remote session transport is not yet implemented \
-         (see docs/superpowers/specs/2026-10-05-remote-sessions-design.md)"
+        "remote session transport is not yet implemented"
     )
 }
 
@@ -95,8 +92,7 @@ impl RemoteBackend {
 
     /// Full `Session` rows from this machine's own `ninox-server` store,
     /// reached over the SSH tunnel — the counterpart to `list_sessions`'s
-    /// `LiveSession` projection, for `Poller` remote reconciliation (see
-    /// `docs/superpowers/specs/2026-10-05-remote-sessions-design.md` §4),
+    /// `LiveSession` projection, for `Poller` remote reconciliation,
     /// which needs the whole row to write into the local store tagged with
     /// `machine_id`. Returns the remote store's raw session list, unfiltered
     /// by `MachineProfile::remote_session` — same scope as `list_sessions`.
@@ -370,6 +366,7 @@ mod tests {
             ssh_target: "user@box.example".to_string(),
             remote_session: "default".to_string(),
             enabled: true,
+            bootstrap: Default::default(),
         };
         let backend = RemoteBackend::for_machine(profile.clone(), 7777);
         let argv = backend.attach_args("sess-1").await;
@@ -437,6 +434,7 @@ mod tests {
             ssh_target: "nonexistent.invalid".to_string(),
             remote_session: "default".to_string(),
             enabled: true,
+            bootstrap: Default::default(),
         };
         let backend = RemoteBackend::for_machine(profile, 7777);
         let err = backend.list_sessions().await.expect_err("must error, never fabricate success");
@@ -451,6 +449,7 @@ mod tests {
             ssh_target: "nonexistent.invalid".to_string(),
             remote_session: "default".to_string(),
             enabled: true,
+            bootstrap: Default::default(),
         };
         let backend = RemoteBackend::for_machine(profile, 7777);
         let err = backend.list_remote_session_rows().await.expect_err("must error, never fabricate success");

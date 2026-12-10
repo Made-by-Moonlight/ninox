@@ -559,7 +559,7 @@ mod tests {
     /// `github.com`.
     #[test]
     fn parse_repo_owner_from_ssh_scp_syntax_with_custom_host_alias() {
-        let (owner, repo) = split_repo("git@github.com-work:Example-Org/ninox.git").unwrap();
+        let (owner, repo) = split_repo("git@github.com-example:Example-Org/ninox.git").unwrap();
         assert_eq!(owner, "Example-Org");
         assert_eq!(repo, "ninox");
     }
@@ -671,7 +671,7 @@ mod tests {
         init_repo(dir.path());
         let workspace = dir.path().to_string_lossy().to_string();
         std::process::Command::new("git")
-            .args(["-C", &workspace, "remote", "add", "internal", "git@github.com-work:Example-Org/ninox.git"])
+            .args(["-C", &workspace, "remote", "add", "internal", "git@github.com-example:Example-Org/ninox.git"])
             .status().unwrap();
         std::process::Command::new("git")
             .args(["-C", &workspace, "remote", "add", "origin", "https://github.com/Made-by-Moonlight/ninox.git"])

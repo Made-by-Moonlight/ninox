@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install prebuilt ninox (Apple silicon macOS) from Synthesia's CodeArtifact.
+# Install prebuilt ninox (Apple silicon macOS) from the configured CodeArtifact registry.
 #
 # Downloads the `ninox-macos` generic package that publish-codeartifact.yml
 # publishes on every release (or, with --channel alpha, the `ninox-macos-alpha`
@@ -23,17 +23,17 @@
 #
 # Environment:
 #   NINOX_INSTALL_DIR               binary install dir (default ~/.local/bin)
-#   NINOX_CODEARTIFACT_DOMAIN       default synthesia-build
+#   NINOX_CODEARTIFACT_DOMAIN       default example-build
 #   NINOX_CODEARTIFACT_DOMAIN_OWNER default: from the CodeArtifact registry URL in
 #                                   ~/.cargo/config.toml, else your AWS session's account
-#   NINOX_CODEARTIFACT_REPOSITORY   default synthesia-cargo
+#   NINOX_CODEARTIFACT_REPOSITORY   default example-cargo
 #   NINOX_CODEARTIFACT_REGION       default eu-west-1
 #   AWS_PROFILE                     the SSO profile to use, as for any aws call
 set -euo pipefail
 
-DOMAIN="${NINOX_CODEARTIFACT_DOMAIN:-synthesia-build}"
+DOMAIN="${NINOX_CODEARTIFACT_DOMAIN:-example-build}"
 DOMAIN_OWNER="${NINOX_CODEARTIFACT_DOMAIN_OWNER:-}"
-REPOSITORY="${NINOX_CODEARTIFACT_REPOSITORY:-synthesia-cargo}"
+REPOSITORY="${NINOX_CODEARTIFACT_REPOSITORY:-example-cargo}"
 REGION="${NINOX_CODEARTIFACT_REGION:-eu-west-1}"
 INSTALL_DIR="${NINOX_INSTALL_DIR:-$HOME/.local/bin}"
 NAMESPACE=ninox

@@ -154,7 +154,7 @@ pub async fn run(args: UpdateArgs) -> Result<()> {
         bail!(
             "prebuilt ninox binaries aren't published for {os}/{arch}; \
              build from source with `cargo install --force ninox-gui ninox-tui` \
-             (or `cargo install --force --registry synthesia-cargo ninox-gui ninox-tui`)"
+             (or `cargo install --force --registry example-cargo ninox-gui ninox-tui`)"
         );
     }
     let triple = bu::target_triple(os, arch).expect("checked by platform_supported above");

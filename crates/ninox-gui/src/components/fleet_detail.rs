@@ -1,5 +1,5 @@
 //! The Fleet tab's opened-island detail panel (300px, right) + bottom
-//! context-action row (62px) — MLOPS-5339 slice 4, `FleetFocused.dc.html`
+//! context-action row (62px) — PROJ-5339 slice 4, `FleetFocused.dc.html`
 //! lines 175-203 / `GUI-Inspect.dc.html`'s PR-review content, restyled to
 //! v1 dark tokens. Neither renders unless something is selected inside an
 //! opened island (`context` returns `None` otherwise) — brief's "Must not:
@@ -642,9 +642,17 @@ pub fn action_row<'a>(app: &'a App, island: &Island, selected: &str) -> Element<
     let name = app.sessions.get(selected).map(|s| s.name.as_str()).unwrap_or(selected);
 
     let mut buttons: Vec<Element<Message>> = Vec::new();
-    if is_orchestrator {
+    if app.show_archived {
+        // Read-only: the session page shows the transcript; nothing here changes a session.
+        buttons.push(action_btn("View conversation", Message::NavigateSession(selected.to_string()), false, false));
+        if is_orchestrator {
+            buttons.push(action_btn("Revive", Message::ReviveOrchestrator(selected.to_string()), true, false));
+            buttons.push(action_btn("Delete…", Message::DeleteAsk(selected.to_string()), false, true));
+        }
+    } else if is_orchestrator {
         buttons.push(action_btn("Message orchestrator", Message::FleetSendMessageOpen(selected.to_string()), false, false));
         buttons.push(action_btn("Connect", Message::NavigateSession(selected.to_string()), false, false));
+        buttons.push(action_btn("Archive…", Message::ArchiveOpen(selected.to_string()), false, false));
         buttons.push(action_btn("Delete…", Message::DeleteAsk(selected.to_string()), false, true));
     } else {
         // A needs-you worker gets both: "Answer in pane" primary (matching
@@ -787,7 +795,7 @@ mod tests {
             id: "s".into(), orchestrator_id: Some("o".into()), name: "s-name".into(), repo: "o/r".into(),
             status: ninox_core::types::SessionStatus::Working, agent_type: "claude-code".into(), cost_usd: 0.0,
             started_at: 0, pr_number: None, pr_id: None,
-            workspace_path: Some(".claude/worktrees/v1-mlops-5339-gui-detail".into()),
+            workspace_path: Some(".claude/worktrees/v1-proj-5339-gui-detail".into()),
             pid: None, model: None, observed_model: None, context_tokens: None, brain_reads: Vec::new(), brain_write: None, context_used_pct: None,
             context_total_tokens: None, context_window_size: None, claude_session_id: None, summary: None,
             terminal_at: None, gate_status: None, merged_at: None, activity: ninox_core::types::ActivityState::Idle,
@@ -795,7 +803,7 @@ mod tests {
             success_criteria: Vec::new(), completion_outcome: None, self_completed_at: None,
             cleanup_result: None, cleanup_at: None,
         };
-        assert_eq!(artifacts_line(&session, None), "branch v1-mlops-5339-gui-detail · no PR yet");
+        assert_eq!(artifacts_line(&session, None), "branch v1-proj-5339-gui-detail · no PR yet");
     }
 
     #[test]
@@ -837,7 +845,7 @@ mod tests {
 
     #[test]
     fn is_web_url_accepts_only_http_and_https() {
-        assert!(is_web_url("https://linear.app/x"));
+        assert!(is_web_url("https://tracker.example.com/x"));
         assert!(is_web_url("http://example.com"));
         assert!(!is_web_url("file:///etc/passwd"));
         assert!(!is_web_url("smb://server/share"));

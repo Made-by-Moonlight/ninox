@@ -1,6 +1,5 @@
 //! Ancestry-gate registration for `HumanConsoleIdentity` — the record that
-//! marks a `ninox-gui`/`ninox-tui` process as genuinely human-launched (see
-//! `docs/superpowers/specs/2026-10-26-user-request-design.md`).
+//! marks a `ninox-gui`/`ninox-tui` process as genuinely human-launched.
 //!
 //! An agent (orchestrator or worker) could try to spawn its own
 //! `ninox-tui`/`ninox-gui` and have it register as a human console to spoof

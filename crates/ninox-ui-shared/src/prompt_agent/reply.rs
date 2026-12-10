@@ -841,12 +841,12 @@ mod tests {
             .apply_transcript(delta(&[], None), 3);
         d.ask("q2".into(), "ninox".into(), 4);
         d.latest_mut().unwrap().apply_transcript(
-            delta(&["Relayed to **Bellhop** via `ninox send`."], Some(true)),
+            delta(&["Relayed to **Widgets** via `ninox send`."], Some(true)),
             5,
         );
         assert_eq!(
             d.summary_line(),
-            "Relayed to Bellhop via ninox send.",
+            "Relayed to Widgets via ninox send.",
             "the one-line indicator is plain text"
         );
     }

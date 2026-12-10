@@ -7,9 +7,9 @@ use ninox_ui_shared::prompt_agent::reply::AnswerState;
 
 use super::fleet::ReplyPanel;
 
-const SHORT_ANSWER: &str = "No. **#1099** is green and waiting on review from the bellhop orchestrator.";
+const SHORT_ANSWER: &str = "No. **#1099** is green and waiting on review from the widgets orchestrator.";
 
-const LONG_ANSWER: &str = "Bellhop's dashboard work is spread over `mlops-5372-bellhop-dashboard-resources` (PR #1099, open) and the GC backlog worker. I'd split the migration into one orchestrator with three workers, so each slice can land on its own.
+const LONG_ANSWER: &str = "Widgets's dashboard work is spread over `proj-5372-widgets-dashboard-resources` (PR #1099, open) and the GC backlog worker. I'd split the migration into one orchestrator with three workers, so each slice can land on its own.
 
 ## Proposed split
 
@@ -31,7 +31,7 @@ Nothing is spawned until you accept.";
 pub fn seed(panel: &mut ReplyPanel, mode: &str, now_ms: i64) {
     for (question, answer) in [
         ("Is #1099 blocked?", SHORT_ANSWER),
-        ("I want to migrate the bellhop dashboard to the new resources API — propose how to split it.", LONG_ANSWER),
+        ("I want to migrate the widgets dashboard to the new resources API — propose how to split it.", LONG_ANSWER),
     ] {
         panel.ask(question.into(), "ninox".into(), now_ms);
         if let Some(turn) = panel.drawer.latest_mut() {
@@ -45,7 +45,7 @@ pub fn seed(panel: &mut ReplyPanel, mode: &str, now_ms: i64) {
         "collapsed" => panel.collapse(),
         "cleared" => panel.cleared(),
         "thinking" => {
-            panel.ask("What's left on the bellhop migration?".into(), "ninox".into(), now_ms);
+            panel.ask("What's left on the widgets migration?".into(), "ninox".into(), now_ms);
         }
         _ => {}
     }

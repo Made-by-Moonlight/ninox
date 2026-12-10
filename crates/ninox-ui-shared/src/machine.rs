@@ -6,6 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use clap::Subcommand;
 use ninox_core::config::{AppConfig, MachineProfile};
 use ninox_core::remote;
+use ninox_core::remote_bootstrap as bootstrap;
 use ninox_core::types::MachineHealth;
 use std::collections::HashMap;
 use std::io::Write;
@@ -53,6 +54,14 @@ pub enum MachineAction {
         /// Track this remote orchestrator/session name without prompting
         #[arg(long)]
         remote_session: Option<String>,
+        /// Apply the plan without asking (also skips the interactive Claude
+        /// login; the exact command to run is printed instead)
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Local checkout to build from when no prebuilt binary matches the
+        /// remote (default: the current directory)
+        #[arg(long)]
+        source: Option<std::path::PathBuf>,
     },
     /// List saved machine profiles
     List {
@@ -65,20 +74,28 @@ pub enum MachineAction {
         /// Profile id (see `ninox machine list`)
         id: String,
     },
-    /// Check an already-added machine for a version-skewed remote binary
-    /// and, with approval, upgrade it to match this machine's version
+    /// Re-probe an added machine and, with one approval, fix whatever is
+    /// off: version-skewed or missing binary, missing tmux/git, config,
+    /// engine supervision, Claude login (alias: `repair`)
+    #[command(alias = "repair")]
     Update {
         /// Profile id (see `ninox machine list`)
         id: String,
+        /// Apply the plan without asking
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// Local checkout to build from when no prebuilt binary matches
+        #[arg(long)]
+        source: Option<std::path::PathBuf>,
     },
 }
 
 pub fn run(action: MachineAction) -> Result<()> {
     match action {
-        MachineAction::Add { host, label, remote_session } => run_add(host, label, remote_session),
+        MachineAction::Add { host, label, remote_session, yes, source } => run_add(host, label, remote_session, yes, source),
         MachineAction::List { json } => run_list(json),
         MachineAction::Remove { id } => run_remove(&id),
-        MachineAction::Update { id } => run_update(&id),
+        MachineAction::Update { id, yes, source } => run_update(&id, yes, source),
     }
 }
 
@@ -101,6 +118,9 @@ fn run_list(json: bool) -> Result<()> {
             m.remote_session,
             if m.enabled { "enabled" } else { "disabled" },
         );
+        if m.bootstrap.needs_login {
+            println!("    needs login: {}", bootstrap::login_command(&m.ssh_target));
+        }
     }
     Ok(())
 }
@@ -134,7 +154,7 @@ fn find_profile<'a>(cfg: &'a AppConfig, id: &str) -> Result<&'a MachineProfile> 
     cfg.remote_machines.machines.iter().find(|m| m.id == id).ok_or_else(|| anyhow::anyhow!("no machine profile with id {id}"))
 }
 
-fn run_update(id: &str) -> Result<()> {
+fn run_update(id: &str, yes: bool, source: Option<std::path::PathBuf>) -> Result<()> {
     let cfg = AppConfig::load()?;
     let profile = find_profile(&cfg, id)?;
     let host = profile.ssh_target.clone();
@@ -143,29 +163,37 @@ fn run_update(id: &str) -> Result<()> {
     remote::ensure_control_master(&host, &control_path).context("could not establish an SSH connection")?;
 
     let local_version = env!("CARGO_PKG_VERSION");
-    let remote_version = remote::probe_remote_version(&host, &control_path)?;
-
-    if !remote::needs_binary_install(remote_version.as_deref(), local_version) {
-        println!("{host} is already on ninox {local_version}");
-        return Ok(());
+    let (local_os, local_arch) = remote::local_platform();
+    let probe = bootstrap::run_probe(&host, &control_path)?;
+    let plan = bootstrap::build_plan(
+        &probe,
+        &bootstrap::PlanContext {
+            local_os: &local_os,
+            local_arch: &local_arch,
+            local_version,
+            local_backend: cfg.runtime.backend,
+        },
+    );
+    print!("{}", bootstrap::render_plan(&host, &probe, &plan, local_version));
+    if !plan.blockers.is_empty() {
+        bail!("can't continue until the problems marked `!` above are fixed");
     }
-
-    match &remote_version {
-        Some(v) => println!("{host}: ninox {v} -> {local_version}"),
-        None => println!("{host} has no ninox binary — install ninox {local_version}?"),
-    }
-    if !prompt_yes_no("Proceed?")? {
+    if !yes && !prompt_yes_no("Apply these changes?")? {
         bail!("aborted: update declined");
     }
 
-    println!("Updating ninox on {host}...");
-    let method = install_and_verify_binary(&host, &control_path, local_version)?;
-    println!("{}", describe_install_method(method, &host));
-
-    if remote_version.is_some() {
-        upgrade_remote_daemons(&host, &control_path)?;
+    let service = apply_plan(&host, &control_path, &probe, &plan, local_version, source.as_deref())?;
+    if probe.ninox_version.is_some() && !matches!(plan.binary, bootstrap::BinaryPlan::AlreadyCurrent) {
+        upgrade_remote_daemons(&host, &control_path, service)?;
     }
 
+    let logged_in = ensure_claude_login(&host, &control_path, &plan, yes);
+    AppConfig::update(|cfg| {
+        if let Some(m) = cfg.remote_machines.machines.iter_mut().find(|m| m.id == id) {
+            m.bootstrap = ninox_core::config::MachineBootstrap { service: Some(service), needs_login: !logged_in };
+        }
+    })?;
+    print_login_summary(&host, logged_in);
     Ok(())
 }
 
@@ -186,24 +214,6 @@ fn default_label(target: &str) -> String {
 /// function so the exact wording is covered by a test.
 fn version_mismatch_after_install(installed: Option<&str>) -> anyhow::Error {
     anyhow::anyhow!("remote binary did not report the expected version after install (got {installed:?})")
-}
-
-/// Human-readable description of how [`remote::install_remote_binary`] put
-/// the binary on `host` — shared by `machine add`'s and `machine update`'s
-/// post-install messaging.
-fn describe_install_method(method: remote::InstallMethod, host: &str) -> String {
-    match method {
-        remote::InstallMethod::CopyLocalBinary => {
-            format!("Copied the local ninox binary to {host}:~/{}/ninox.", remote::REMOTE_INSTALL_DIR)
-        }
-        remote::InstallMethod::FetchPrebuilt => {
-            format!("{host}'s architecture differs from this machine's — installed a matching prebuilt binary instead.")
-        }
-        remote::InstallMethod::CargoInstallFallback => format!(
-            "{host}'s architecture differs from this machine's and no matching prebuilt was available — \
-             installed via `cargo install` on {host} instead (requires a Rust toolchain there)."
-        ),
-    }
 }
 
 /// The warning printed when a best-effort post-install `restart --all`
@@ -254,7 +264,7 @@ fn ptyd_upgrade_needed(previous: &Option<remote::PtydStatus>) -> bool {
 /// which must not be mistaken for "nothing was running"); the
 /// engine-service restart and agent-session refresh are orthogonal
 /// best-effort steps, same as `restart_remote_sessions` already was.
-fn upgrade_remote_daemons(target: &str, control_path: &std::path::Path) -> Result<()> {
+fn upgrade_remote_daemons(target: &str, control_path: &std::path::Path, service: ninox_core::config::RemoteServiceKind) -> Result<()> {
     let previous = remote::probe_remote_ptyd_status(target, control_path)?;
     if ptyd_upgrade_needed(&previous) {
         println!("Live-upgrading ptyd on {target}...");
@@ -263,9 +273,11 @@ fn upgrade_remote_daemons(target: &str, control_path: &std::path::Path) -> Resul
         println!("ptyd on {target} is live-upgraded.");
     }
 
-    match remote::restart_remote_engine_service(target, control_path) {
-        Ok(()) => println!("Restarted the ninox engine service on {target}."),
-        Err(e) => println!("{}", engine_restart_warning(target, &e.to_string())),
+    if service == ninox_core::config::RemoteServiceKind::Systemd {
+        match remote::restart_remote_engine_service(target, control_path) {
+            Ok(()) => println!("Restarted the ninox engine service on {target}."),
+            Err(e) => println!("{}", engine_restart_warning(target, &e.to_string())),
+        }
     }
 
     println!("Restarting live sessions on {target} to pick up the new build...");
@@ -273,30 +285,118 @@ fn upgrade_remote_daemons(target: &str, control_path: &std::path::Path) -> Resul
     Ok(())
 }
 
-/// Installs/updates the remote binary on `target` so it matches
-/// `local_version` exactly, then verifies the result — the common tail of
-/// `machine add`'s approved install and `machine update`'s approved
-/// upgrade.
-fn install_and_verify_binary(target: &str, control_path: &std::path::Path, local_version: &str) -> Result<remote::InstallMethod> {
-    // `current_exe()` reports the path ninox was *invoked* through — on
-    // macOS that's the `ninox`/`nx` alias symlink itself, not what it
-    // resolves to. `install_remote_binary`'s prebuilt-fetch and
-    // cargo-install-fallback paths key off the binary's file name (to find
-    // it in the release tarball / know which crate to install), so an
-    // unresolved `ninox`/`nx` name would break both; `canonical_exe()` is
-    // the same fix `update_cli.rs` already applies for this exact reason.
+/// Installs ninox on `host` per `plan.binary`, falling back from a missing
+/// prebuilt to a source build.
+fn install_planned_binary(
+    host: &str,
+    control_path: &std::path::Path,
+    plan: &bootstrap::Plan,
+    probe: &bootstrap::RemoteProbe,
+    local_version: &str,
+    source: Option<&std::path::Path>,
+) -> Result<()> {
     let local_bin = ninox_core::hooks::canonical_exe()?;
-    let local_platform = remote::local_platform();
-    let backend = remote::SshInstallBackend { target, control_path, local_bin: &local_bin, local_version };
-    let method = remote::install_remote_binary(&backend, (local_platform.0.as_str(), local_platform.1.as_str()))?;
-    let installed = remote::probe_remote_version(target, control_path)?;
-    if installed.as_deref() != Some(local_version) {
-        return Err(version_mismatch_after_install(installed.as_deref()));
+    let source_build = || -> Result<()> {
+        let commit = ninox_core::server_control::BUILD_HASH;
+        let checkout = bootstrap::resolve_source_checkout(source, commit)?;
+        println!("Building ninox {local_version} from source on {host} — this is slow (installs rustup, compiles)...");
+        bootstrap::build_on_remote(host, control_path, &checkout, commit, local_version)
+    };
+    match &plan.binary {
+        bootstrap::BinaryPlan::AlreadyCurrent => return Ok(()),
+        bootstrap::BinaryPlan::CopyLocal => remote::install_local_binary(host, control_path, &local_bin)?,
+        bootstrap::BinaryPlan::Prebuilt(artifact) => {
+            let fetched = remote::install_prebuilt_binary(
+                host, control_path, &local_bin, local_version, &probe.os, &probe.arch,
+            );
+            match fetched {
+                Ok(true) => println!("Installed prebuilt {}.", artifact.asset),
+                Ok(false) => {
+                    println!("No published {} for this version.", artifact.asset);
+                    source_build()?;
+                }
+                Err(e) => {
+                    println!("Couldn't fetch the prebuilt ({e:#}).");
+                    source_build()?;
+                }
+            }
+        }
+        bootstrap::BinaryPlan::SourceBuild => source_build()?,
     }
-    Ok(method)
+    let installed = remote::probe_remote_version(host, control_path)?;
+    ensure!(installed.as_deref() == Some(local_version), "{}", version_mismatch_after_install(installed.as_deref()));
+    Ok(())
 }
 
-fn run_add(host: String, label: Option<String>, remote_session_override: Option<String>) -> Result<()> {
+/// Carries out `plan` on `host` (deps, binary, config, engine supervision)
+/// and returns how the engine is now kept running. Shared by `add` and
+/// `update`/`repair`; every step is idempotent.
+fn apply_plan(
+    host: &str,
+    control_path: &std::path::Path,
+    probe: &bootstrap::RemoteProbe,
+    plan: &bootstrap::Plan,
+    local_version: &str,
+    source: Option<&std::path::Path>,
+) -> Result<ninox_core::config::RemoteServiceKind> {
+    use ninox_core::config::RemoteServiceKind;
+    if !plan.deps.is_empty() {
+        println!("Installing dependencies on {host}...");
+        bootstrap::install_deps(host, control_path, probe, &plan.deps)?;
+    }
+    install_planned_binary(host, control_path, plan, probe, local_version, source)?;
+    bootstrap::write_remote_config(host, control_path, probe, plan)?;
+    match plan.service {
+        RemoteServiceKind::Systemd => {
+            println!("Running `ninox service install` on {host}...");
+            let out = remote::run_remote_ninox(host, control_path, "service install")?;
+            ensure!(
+                out.status.success(),
+                "ninox service install failed on {host}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        RemoteServiceKind::Launcher => {
+            println!("Starting the engine on {host} in a supervised tmux session (no systemd user session)...");
+            let binary_changed = !matches!(plan.binary, bootstrap::BinaryPlan::AlreadyCurrent);
+            bootstrap::restart_engine(host, control_path, RemoteServiceKind::Launcher, binary_changed)?;
+        }
+    }
+    Ok(plan.service)
+}
+
+/// Runs the interactive Claude login when it's needed and this is an
+/// interactive run; returns whether Claude is logged in afterwards.
+fn ensure_claude_login(host: &str, control_path: &std::path::Path, plan: &bootstrap::Plan, yes: bool) -> bool {
+    use std::io::IsTerminal;
+    if !plan.needs_login {
+        return true;
+    }
+    if yes || !std::io::stdin().is_terminal() {
+        return false;
+    }
+    println!("Logging in to Claude on {host} (complete the step it shows)...");
+    if let Err(e) = bootstrap::run_claude_login(host, control_path) {
+        println!("warning: login did not run: {e:#}");
+    }
+    bootstrap::claude_logged_in(host, control_path)
+}
+
+fn print_login_summary(host: &str, logged_in: bool) {
+    if logged_in {
+        println!("Claude is logged in on {host}; the login lives in its home directory, so it survives a resume.");
+    } else {
+        println!("Needs login: run `{}` and finish the step it shows.", bootstrap::login_command(host));
+    }
+}
+
+fn run_add(
+    host: String,
+    label: Option<String>,
+    remote_session_override: Option<String>,
+    yes: bool,
+    source: Option<std::path::PathBuf>,
+) -> Result<()> {
     let existing = AppConfig::load()?;
     ensure!(
         !existing.remote_machines.machines.iter().any(|m| m.ssh_target == host),
@@ -311,56 +411,36 @@ fn run_add(host: String, label: Option<String>, remote_session_override: Option<
     remote::ensure_control_master(&host, &control_path).context("could not establish an SSH connection")?;
 
     let local_version = env!("CARGO_PKG_VERSION");
-    let remote_version = remote::probe_remote_version(&host, &control_path)?;
-    let install_needed = remote::needs_binary_install(remote_version.as_deref(), local_version);
-
-    let mut discovered =
-        if install_needed { None } else { remote::list_remote_orchestrators(&host, &control_path).ok() };
-    let service_install_needed = discovered.is_none();
-
-    if install_needed || service_install_needed {
-        println!("The following changes on {host} need your approval:");
-        match (&remote_version, install_needed) {
-            (Some(v), true) => println!("  - update the ninox binary ({v} -> {local_version})"),
-            (None, true) => println!("  - install the ninox binary (v{local_version})"),
-            _ => {}
-        }
-        if service_install_needed {
-            println!("  - run `ninox service install` (starts the headless engine)");
-        }
-        if !prompt_yes_no("Proceed?")? {
-            remote::close_control_master(&host, &control_path);
-            bail!("aborted: remote changes declined");
-        }
-
-        if install_needed {
-            println!("Installing ninox on {host}...");
-            let method = install_and_verify_binary(&host, &control_path, local_version)?;
-            println!("{}", describe_install_method(method, &host));
-        }
-
-        println!("Running `ninox service install` on {host}...");
-        let out = remote::run_remote_ninox(&host, &control_path, "service install")?;
-        ensure!(
-            out.status.success(),
-            "ninox service install failed on {host}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-
-        // A pre-existing binary (just the wrong version) implies there may
-        // already be live sessions running under it — refresh them so they
-        // pick up the build we just installed. A from-scratch install has
-        // nothing running yet, so there's nothing to restart.
-        if install_needed && remote_version.is_some() {
-            upgrade_remote_daemons(&host, &control_path)?;
-        }
-
-        discovered = Some(remote::list_remote_orchestrators(&host, &control_path).context(
-            "ninox service install ran but the remote ninox-server still isn't reachable",
-        )?);
+    let (local_os, local_arch) = remote::local_platform();
+    let probe = bootstrap::run_probe(&host, &control_path)?;
+    let plan = bootstrap::build_plan(
+        &probe,
+        &bootstrap::PlanContext {
+            local_os: &local_os,
+            local_arch: &local_arch,
+            local_version,
+            local_backend: existing.runtime.backend,
+        },
+    );
+    print!("{}", bootstrap::render_plan(&host, &probe, &plan, local_version));
+    if !plan.blockers.is_empty() {
+        remote::close_control_master(&host, &control_path);
+        bail!("can't continue until the problems marked `!` above are fixed");
+    }
+    if !yes && !prompt_yes_no("Apply these changes?")? {
+        remote::close_control_master(&host, &control_path);
+        bail!("aborted: remote changes declined");
     }
 
-    let discovered = discovered.unwrap_or_default();
+    let service = apply_plan(&host, &control_path, &probe, &plan, local_version, source.as_deref())?;
+
+    // A pre-existing binary may have live daemons and panes still running
+    // the old build; a from-scratch install has nothing to refresh.
+    if probe.ninox_version.is_some() && !matches!(plan.binary, bootstrap::BinaryPlan::AlreadyCurrent) {
+        upgrade_remote_daemons(&host, &control_path, service)?;
+    }
+
+    let discovered = wait_for_remote_engine(&host, &control_path)?;
 
     let remote_session = match remote_session_override {
         Some(name) => {
@@ -372,10 +452,11 @@ fn run_add(host: String, label: Option<String>, remote_session_override: Option<
             }
             name
         }
-        None => pick_remote_session(&host, &control_path, &discovered)?,
+        None => pick_remote_session(&host, &control_path, &discovered, yes)?,
     };
 
     let label = label.unwrap_or_else(|| default_label(&host));
+    let was_enabled = existing.remote_machines.enabled;
     AppConfig::update(|cfg| {
         cfg.remote_machines.enabled = true;
         cfg.remote_machines.machines.push(MachineProfile {
@@ -384,11 +465,37 @@ fn run_add(host: String, label: Option<String>, remote_session_override: Option<
             ssh_target: host.clone(),
             remote_session: remote_session.clone(),
             enabled: true,
+            bootstrap: ninox_core::config::MachineBootstrap { service: Some(service), needs_login: plan.needs_login },
         });
+    })?;
+    if !was_enabled {
+        println!("Enabled remote machines locally (`[remote_machines] enabled = true`).");
+    }
+
+    let logged_in = ensure_claude_login(&host, &control_path, &plan, yes);
+    AppConfig::update(|cfg| {
+        if let Some(m) = cfg.remote_machines.machines.iter_mut().find(|m| m.id == profile_id) {
+            m.bootstrap = ninox_core::config::MachineBootstrap { service: Some(service), needs_login: !logged_in };
+        }
     })?;
 
     println!("Added machine '{label}' ({profile_id}) -> {host}, tracking session '{remote_session}'.");
+    print_login_summary(&host, logged_in);
     Ok(())
+}
+
+/// The remote orchestrators once its engine answers (it takes a few
+/// seconds to come up after a fresh start).
+fn wait_for_remote_engine(host: &str, control_path: &std::path::Path) -> Result<Vec<remote::RemoteOrchestrator>> {
+    let mut last = None;
+    for _ in 0..15 {
+        match remote::list_remote_orchestrators(host, control_path) {
+            Ok(found) => return Ok(found),
+            Err(e) => last = Some(e),
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    Err(last.unwrap()).context(format!("the ninox engine on {host} didn't come up (see ~/.local/state/ninox/engine.log there)"))
 }
 
 /// Resolve which remote orchestrator/session name to track: prompt among
@@ -398,11 +505,12 @@ fn pick_remote_session(
     host: &str,
     control_path: &std::path::Path,
     discovered: &[remote::RemoteOrchestrator],
+    yes: bool,
 ) -> Result<String> {
     match discovered {
         [] => {
             ensure!(
-                prompt_yes_no(&format!(
+                yes || prompt_yes_no(&format!(
                     "No existing sessions found on {host}. Spawn a default orchestrator there now?"
                 ))?,
                 "aborted: no remote session to track and no orchestrator was spawned"
@@ -417,6 +525,11 @@ fn pick_remote_session(
             Ok("default".to_string())
         }
         [only] => Ok(only.name.clone()),
+        many if yes => {
+            let chosen = many.iter().find(|o| o.name == "default").unwrap_or(&many[0]);
+            println!("Multiple sessions found on {host}; tracking '{}' (pass --remote-session to choose).", chosen.name);
+            Ok(chosen.name.clone())
+        }
         many => {
             println!("Multiple sessions found on {host}:");
             for (i, o) in many.iter().enumerate() {
@@ -446,8 +559,8 @@ mod tests {
     fn collect_rows_joins_health_by_id_and_preserves_config_order() {
         let mut cfg = AppConfig::default();
         cfg.remote_machines.machines = vec![
-            MachineProfile { id: "a".into(), label: "A".into(), ssh_target: "a@host".into(), remote_session: "default".into(), enabled: true },
-            MachineProfile { id: "b".into(), label: "B".into(), ssh_target: "b@host".into(), remote_session: "default".into(), enabled: false },
+            MachineProfile { id: "a".into(), label: "A".into(), ssh_target: "a@host".into(), remote_session: "default".into(), enabled: true, bootstrap: Default::default() },
+            MachineProfile { id: "b".into(), label: "B".into(), ssh_target: "b@host".into(), remote_session: "default".into(), enabled: false, bootstrap: Default::default() },
         ];
         let mut health = std::collections::HashMap::new();
         health.insert("a".to_string(), ninox_core::types::MachineHealth::Connected);
@@ -466,20 +579,6 @@ mod tests {
     fn default_label_uses_the_host_portion_of_user_at_host() {
         assert_eq!(default_label("alice@10.0.0.5"), "10.0.0.5");
         assert_eq!(default_label("build-box"), "build-box");
-    }
-
-    #[test]
-    fn describe_install_method_names_the_host_for_each_method() {
-        let host = "box.example";
-        assert_eq!(
-            describe_install_method(remote::InstallMethod::CopyLocalBinary, host),
-            "Copied the local ninox binary to box.example:~/.local/bin/ninox."
-        );
-        assert!(describe_install_method(remote::InstallMethod::FetchPrebuilt, host)
-            .contains("installed a matching prebuilt binary"));
-        assert!(
-            describe_install_method(remote::InstallMethod::CargoInstallFallback, host).contains("cargo install")
-        );
     }
 
     #[test]
@@ -526,6 +625,7 @@ mod tests {
             ssh_target: ssh_target.to_string(),
             remote_session: "default".to_string(),
             enabled: true,
+            bootstrap: Default::default(),
         }
     }
 
@@ -558,6 +658,30 @@ mod tests {
             action: MachineAction,
         }
         let cli = Cli::parse_from(["ninox-machine", "update", "prof1"]);
-        assert!(matches!(cli.action, MachineAction::Update { id } if id == "prof1"));
+        assert!(matches!(cli.action, MachineAction::Update { id, yes: false, .. } if id == "prof1"));
+        let cli = Cli::parse_from(["ninox-machine", "repair", "prof1", "--yes"]);
+        assert!(matches!(cli.action, MachineAction::Update { id, yes: true, .. } if id == "prof1"));
+    }
+
+    #[test]
+    fn add_subcommand_parses_yes_and_source() {
+        use clap::Parser;
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: MachineAction,
+        }
+        let cli = Cli::parse_from(["ninox-remote", "add", "me@box", "--label", "b", "--yes", "--source", "/src"]);
+        match cli.action {
+            MachineAction::Add { host, label, yes, source, remote_session } => {
+                assert_eq!(host, "me@box");
+                assert_eq!(label.as_deref(), Some("b"));
+                assert!(yes && remote_session.is_none());
+                assert_eq!(source, Some(std::path::PathBuf::from("/src")));
+            }
+            _ => panic!("expected Add"),
+        }
+        let cli = Cli::parse_from(["ninox-remote", "add", "me@box"]);
+        assert!(matches!(cli.action, MachineAction::Add { yes: false, source: None, .. }));
     }
 }

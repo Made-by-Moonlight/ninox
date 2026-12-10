@@ -104,7 +104,7 @@ fn tab_chip<'a>(label: String, msg: Message, is_active: bool) -> Element<'a, Mes
 
 /// Orchestrator scope chips ("All" plus one per orchestrator). Wraps onto
 /// further rows instead of shrinking any chip below its label's natural
-/// width (MLOPS-5337) — `iced`'s non-wrapping `Row` layout hands `Shrink`
+/// width — `iced`'s non-wrapping `Row` layout hands `Shrink`
 /// children width from a shared budget that only decreases and is never
 /// reset, so once ~18 orchestrators exceed the container width, later
 /// chips get squeezed to a near-zero width and their text wraps
@@ -128,7 +128,7 @@ fn orchestrator_chip_row<'a>(
 
 /// Sessions counted toward the "total" figure — every session that isn't
 /// itself an orchestrator's own bookkeeping session, and never the
-/// prompt-agent singleton (MLOPS-5415), which is answered by `ninox
+/// prompt-agent singleton, which is answered by `ninox
 /// list`/`connect` directly but has no Board row of its own.
 pub(crate) fn total_session_count(app: &App) -> usize {
     let orch_ids: std::collections::HashSet<&str> =
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(truncate_chars("short-name", 34), "short-name");
     }
 
-    /// MLOPS-5337: with ~18 orchestrators the chip row's combined natural
+    /// PROJ-5337: with ~18 orchestrators the chip row's combined natural
     /// width exceeds the container width. `iced`'s non-wrapping `Row`
     /// layout (`iced_core::layout::flex::resolve`) hands each `Shrink`
     /// child a width from a shared budget that only ever decreases and is
@@ -513,7 +513,7 @@ mod tests {
         use ninox_core::types::Orchestrator;
 
         // 18 orchestrators mirrors the real fleet-board data dir that
-        // triggered MLOPS-5337.
+        // triggered PROJ-5337.
         let orchestrators: Vec<Orchestrator> = (0..18)
             .map(|i| Orchestrator {
                 id: format!("orch-{i:02}"),

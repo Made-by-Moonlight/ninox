@@ -1,5 +1,5 @@
 use ninox_core::{events::Engine, types::Orchestrator};
-use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use axum::{extract::{Query, State}, http::StatusCode, routing::get, Json, Router};
 use std::sync::Arc;
 
 pub fn orchestrators_router(engine: Arc<Engine>) -> Router {
@@ -8,9 +8,10 @@ pub fn orchestrators_router(engine: Arc<Engine>) -> Router {
         .with_state(engine)
 }
 
-async fn list(State(e): State<Arc<Engine>>) -> Result<Json<Vec<Orchestrator>>, StatusCode> {
+async fn list(State(e): State<Arc<Engine>>, Query(q): Query<super::sessions::ArchivedQuery>) -> Result<Json<Vec<Orchestrator>>, StatusCode> {
+    let hidden = e.store.archived_tree_ids().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     e.store
         .list_orchestrators()
-        .map(Json)
+        .map(|all| Json(all.into_iter().filter(|o| hidden.contains(&o.id) == q.archived).collect()))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

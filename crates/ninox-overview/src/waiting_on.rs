@@ -1,5 +1,5 @@
 //! A human-readable "Waiting on" phrase for a `Blocked` session's
-//! `activity_note` (MLOPS-5339 slice 5 item 2) — the GUI detail panel
+//! `activity_note` (PROJ-5339 slice 5 item 2) — the GUI detail panel
 //! previously showed the raw hook-written note verbatim (e.g.
 //! `[awaiting] input: AskUserQuestion`), exposing Claude Code's internal
 //! tool name instead of anything a human reading the panel would

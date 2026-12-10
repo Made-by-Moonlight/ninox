@@ -434,8 +434,8 @@ fn turn_window_matches_proposer_and_time() {
 fn proposal_json_accepts_the_generate_shape_plus_extras() {
     let raw = r#"{"parent_id":"ninox","sections":[
         {"id":"a","parent_id":"ninox","worker_type":"Researcher","brief":"map it","dependencies":[],
-         "name":"Map it","workspace":"/r","linear":"MLOPS-1","model":"opus","brain_reads":["default"]}]}"#;
+         "name":"Map it","workspace":"/r","linear":"PROJ-1","model":"opus","brain_reads":["default"]}]}"#;
     let p: Proposal = serde_json::from_str(raw).unwrap();
-    assert_eq!(p.sections[0].linear.as_deref(), Some("MLOPS-1"));
+    assert_eq!(p.sections[0].linear.as_deref(), Some("PROJ-1"));
     assert!(serde_json::from_str::<Proposal>(r#"{"sections":[{"id":"a","brief":"b","worker_type":"X","bogus":1}]}"#).is_err());
 }

@@ -203,8 +203,8 @@ mod tests {
 
     #[test]
     fn read_fields_handles_inline_and_block_lists() {
-        let md = "---\nname: Tmux sockets\ntype: concepts\ntags: [a, b]\nrepos:\n  - ninox\n  - bellhop\n---\n\n# Body\ntext\n";
-        assert_eq!(read_fields(md), fields("Tmux sockets", &["a", "b"], &["ninox", "bellhop"], "# Body\ntext\n"));
+        let md = "---\nname: Tmux sockets\ntype: concepts\ntags: [a, b]\nrepos:\n  - ninox\n  - widgets\n---\n\n# Body\ntext\n";
+        assert_eq!(read_fields(md), fields("Tmux sockets", &["a", "b"], &["ninox", "widgets"], "# Body\ntext\n"));
     }
 
     #[test]
@@ -215,10 +215,10 @@ mod tests {
     #[test]
     fn apply_keeps_unknown_keys_comments_and_key_order() {
         let md = "---\n# provenance: written by hand\ntype: decisions\nname: Old name\nupdated: 2026-10-01\ntags: [x]\ncustom_key: keep me\nrepos:\n  - ninox\nstatus: active\n---\n\nold body\n";
-        let out = apply_fields(md, &fields("New name", &["y", "z"], &["bellhop"], "new body\n"));
+        let out = apply_fields(md, &fields("New name", &["y", "z"], &["widgets"], "new body\n"));
         assert_eq!(
             out,
-            "---\n# provenance: written by hand\ntype: decisions\nname: New name\nupdated: 2026-10-01\ntags: [y, z]\ncustom_key: keep me\nrepos: [bellhop]\nstatus: active\n---\n\nnew body\n"
+            "---\n# provenance: written by hand\ntype: decisions\nname: New name\nupdated: 2026-10-01\ntags: [y, z]\ncustom_key: keep me\nrepos: [widgets]\nstatus: active\n---\n\nnew body\n"
         );
     }
 

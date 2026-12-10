@@ -64,6 +64,31 @@ async fn for_new_with_a_hand_edited_remote_config_errors_honestly_instead_of_sil
 }
 
 #[tokio::test]
+async fn live_tmux_panes_stay_usable_when_ptyd_is_the_default() {
+    let tmux = MockBackend::new(Backend::Tmux, &["legacy"]);
+    let ptyd = MockBackend::new(Backend::Ptyd, &["fresh"]);
+    let rt = runtime(&tmux, Some(&ptyd));
+
+    // A config with no `[runtime] backend` key resolves to ptyd for new sessions...
+    let unset: crate::config::AppConfig = toml::from_str("port = 8080\n").unwrap();
+    assert_eq!(rt.for_new(unset.runtime.backend).kind(), Backend::Ptyd);
+
+    // ...while the live tmux pane is still reached through tmux: read, send, list, reap.
+    let legacy = rt.for_existing("legacy", &SessionKindData::Local).await;
+    assert_eq!(legacy.kind(), Backend::Tmux);
+    legacy.read_screen("legacy", 0, false).await.unwrap();
+    legacy.send_keys("legacy", "hi").await.unwrap();
+    assert_eq!(rt.liveness("legacy").await, Liveness::Live);
+    let mut ids: Vec<_> = rt.list_sessions().await.unwrap().into_iter().map(|s| (s.id, s.backend)).collect();
+    ids.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(ids, vec![("fresh".to_string(), Backend::Ptyd), ("legacy".to_string(), Backend::Tmux)]);
+    rt.kill_session("legacy").await.unwrap();
+
+    assert_eq!(tmux.calls(), vec!["read legacy", "send legacy", "kill legacy"]);
+    assert!(ptyd.calls().is_empty(), "{:?}", ptyd.calls());
+}
+
+#[tokio::test]
 async fn kill_of_a_ptyd_pane_also_clears_a_same_named_tmux_session_best_effort() {
     let tmux = Arc::new(MockBackend {
         fail_kill: true,

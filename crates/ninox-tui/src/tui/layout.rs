@@ -384,7 +384,20 @@ pub fn compute(area: Rect, st: &TuiState) -> Layout {
     tabs(&mut lay);
     match st.view {
         View::Fleet if matches!(st.focus, Focus::Pane | Focus::Inspector) => fleet_pane(&mut lay, body, st),
-        View::Fleet => lay.fleet = Some(fleet(body, st, st.tree_collapsed)),
+        View::Fleet => {
+            let fl = fleet(body, st, st.tree_collapsed);
+            if fl.tree.width >= 3 {
+                let narrow = fl.tree.width == body.width;
+                let content = Rect {
+                    x: fl.tree.x + 1,
+                    width: fl.tree.width.saturating_sub(if narrow { 2 } else { 3 }),
+                    ..fl.tree
+                };
+                sidebar(&mut lay, content, st);
+                lay.sidebar = Some(fl.tree);
+            }
+            lay.fleet = Some(fl);
+        }
         View::Board => lay.kanban = Some(kanban(body)),
         View::Plans => {}
         View::Brain => lay.brain = Some(brain(body, st)),
@@ -601,7 +614,9 @@ fn sidebar(lay: &mut Layout, area: Rect, st: &TuiState) {
     let items = st.sidebar_items();
     let sel = items.iter().position(|it| *it == SideItem::Session { row: st.selected, pinned: false }).unwrap_or(0);
     let h = list.height.max(1) as usize;
-    lay.sidebar_offset = sel.saturating_sub(h - 1);
+    // Keep the selected row's status line in view with it.
+    let sel_end = sel + usize::from(items.get(sel + 1) == Some(&SideItem::Status(st.selected)));
+    lay.sidebar_offset = sel_end.saturating_sub(h - 1).min(sel);
     lay.sidebar_items = items;
     lay.sidebar_list = Some(list);
     let pinned = st.cursor_pinned();
@@ -926,7 +941,10 @@ mod tests {
         let mut lay = Layout::default();
         fleet_pane(&mut lay, Rect::new(0, 2, 120, 17), &s);
         let h = lay.sidebar_list.unwrap().height as usize;
-        assert!(lay.sidebar_offset <= 45 && 45 < lay.sidebar_offset + h);
+        let at = lay.sidebar_items.iter().position(|i| *i == SideItem::Session { row: 45, pinned: false }).unwrap();
+        assert!(lay.sidebar_offset <= at && at < lay.sidebar_offset + h);
+        assert!(at + 1 < lay.sidebar_offset + h, "its status line is in view too");
+        assert_eq!(lay.sidebar_items[at + 1], SideItem::Status(45));
     }
 
     #[test]

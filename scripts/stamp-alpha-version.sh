@@ -5,7 +5,7 @@
 # committed. Fails unless `cargo metadata` then reports exactly that version
 # for every workspace member.
 #
-# Usage: scripts/stamp-alpha-version.sh 1.0.0-alpha.7
+# Usage: scripts/stamp-alpha-version.sh 1.2.0-alpha.7
 set -euo pipefail
 
 version="${1:-}"

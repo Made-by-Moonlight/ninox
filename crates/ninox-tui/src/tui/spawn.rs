@@ -1,7 +1,7 @@
 //! The Spawn modal (`n`): Kind/Name/Workspace/Worker type/Agent/Model/
 //! Brains/Writes to/Prompt as a `Field` list, mirroring `worker_types.rs`'s and
 //! `settings.rs`'s shape so Tab/Shift-Tab, h/l stepping and text editing all
-//! behave the same way across every TUI modal. See `BRIEF-MLOPS-5350-tui-
+//! behave the same way across every TUI modal. See `BRIEF-PROJ-5350-tui-
 //! parity.md` item 1.
 
 use ninox_core::config::AppConfig;
@@ -55,6 +55,8 @@ pub struct SpawnForm {
     config: AppConfig,
     registry: ninox_core::harness::HarnessRegistry,
     pub brains: Vec<BrainOption>,
+    /// Folders the workspace fields cycle through with Left/Right.
+    pub choices: ninox_core::spawn_workspaces::SpawnChoices,
     /// Set once the user picks an Agent / a Model. Until then that field
     /// mirrors the resolved default for the chosen kind and type, and a
     /// submit resolves afresh instead of pinning it as an explicit pick.
@@ -92,6 +94,13 @@ fn field(id: FieldId, label: &str, value: String, kind: Kind, options: Vec<Strin
 /// Orchestrator, Harness/Model/Catalogue/WorkerType default to the
 /// registries' first/preferred entries.
 pub fn build(config: &AppConfig) -> SpawnForm {
+    build_with(config, [])
+}
+
+/// `build`, with recent workspaces drawn from `sessions` and the default
+/// workspace prefilled for a standalone spawn.
+pub fn build_with<'a>(config: &AppConfig, sessions: impl IntoIterator<Item = &'a ninox_core::Session>) -> SpawnForm {
+    let choices = ninox_core::spawn_workspaces::choices(config, sessions, ninox_core::spawn_workspaces::RECENT_LIMIT);
     let registry = config.registry();
     let harness_names = registry.enabled_names();
 
@@ -118,7 +127,7 @@ pub fn build(config: &AppConfig) -> SpawnForm {
               vec!["Orchestrator".to_string(), "Standalone".to_string()]),
         field(FieldId::Name, "Name", String::new(), Kind::Text, Vec::new()),
         field(FieldId::WorkspaceFolder, "Workspace folder", String::new(), Kind::Text, Vec::new()),
-        field(FieldId::Workspace, "Workspace", String::new(), Kind::Text, Vec::new()),
+        field(FieldId::Workspace, "Workspace", choices.default.clone().unwrap_or_default(), Kind::Text, Vec::new()),
         field(FieldId::WorkerType, "Worker type", default_type, Kind::Choice, type_names),
         field(FieldId::Harness, "Agent", String::new(), Kind::Choice, harness_names),
         field(FieldId::Model, "Model", String::new(), Kind::Choice, Vec::new()),
@@ -127,7 +136,7 @@ pub fn build(config: &AppConfig) -> SpawnForm {
         field(FieldId::BrainWrite, "Writes to", String::new(), Kind::Choice, Vec::new()),
         field(FieldId::Prompt, "Initial prompt", String::new(), Kind::Text, Vec::new()),
     ];
-    let mut form = SpawnForm { fields, focus: 0, error: None, config: config.clone(), registry, brains, harness_picked: false, model_picked: false };
+    let mut form = SpawnForm { fields, focus: 0, error: None, config: config.clone(), registry, brains, choices, harness_picked: false, model_picked: false };
     sync_brain_write(&mut form, Some("default"));
     sync_to_resolved(&mut form);
     form
@@ -214,6 +223,10 @@ pub fn next_focus(form: &SpawnForm, back: bool) -> usize {
 /// `Model` to its first option.
 pub fn step(form: &mut SpawnForm, back: bool) {
     let id = form.fields[form.focus].id.clone();
+    if matches!(id, FieldId::Workspace | FieldId::WorkspaceFolder) {
+        cycle_workspace(form, back);
+        return;
+    }
     let f = &mut form.fields[form.focus];
     if f.kind != Kind::Choice || f.options.is_empty() {
         return;
@@ -232,6 +245,40 @@ pub fn step(form: &mut SpawnForm, back: bool) {
         FieldId::Kind | FieldId::WorkerType => sync_to_resolved(form),
         _ => {}
     }
+}
+
+/// Every folder the workspace fields cycle through: presets, then recents.
+fn workspace_options(form: &SpawnForm) -> Vec<&String> {
+    form.choices.presets.iter().chain(&form.choices.recents).collect()
+}
+
+/// Left/Right on a workspace field: the next (or previous) preset or recent
+/// folder, wrapping. A typed value that is not one of them starts from the
+/// first (or last) choice.
+fn cycle_workspace(form: &mut SpawnForm, back: bool) {
+    let opts = workspace_options(form);
+    let n = opts.len();
+    if n == 0 {
+        return;
+    }
+    let current = opts.iter().position(|o| **o == form.fields[form.focus].value);
+    let next = match (current, back) {
+        (Some(i), false) => (i + 1) % n,
+        (Some(i), true) => (i + n - 1) % n,
+        (None, false) => 0,
+        (None, true) => n - 1,
+    };
+    let value = opts[next].clone();
+    form.fields[form.focus].value = value;
+}
+
+/// Hint under a focused workspace field, `None` when nothing is on offer.
+pub fn workspace_hint(form: &SpawnForm) -> Option<String> {
+    if !matches!(form.fields[form.focus].id, FieldId::Workspace | FieldId::WorkspaceFolder) {
+        return None;
+    }
+    let (p, r) = (form.choices.presets.len(), form.choices.recents.len());
+    (p + r > 0).then(|| format!("←/→ cycles {p} preset{} and {r} recent folder{}", if p == 1 { "" } else { "s" }, if r == 1 { "" } else { "s" }))
 }
 
 fn touch_if_custom_model(form: &mut SpawnForm) {
@@ -468,6 +515,71 @@ mod tests {
 
     fn set_value(f: &mut SpawnForm, id: FieldId, value: &str) {
         get_mut(f, &id).value = value.to_string();
+    }
+
+    fn presets_config(tmp: &tempfile::TempDir, names: &[&str], default: Option<&str>) -> (AppConfig, Vec<String>) {
+        let mut cfg = AppConfig { orchestrator_root: Some(tmp.path().join("orch")), ..AppConfig::default() };
+        for n in names {
+            let d = tmp.path().join(n);
+            std::fs::create_dir_all(&d).unwrap();
+            cfg.spawn.add_workspace(d.to_str().unwrap(), &cfg.resolved_orchestrator_root()).unwrap();
+        }
+        cfg.spawn.default_workspace = default.map(|n| cfg.spawn.workspaces[names.iter().position(|x| *x == n).unwrap()].clone());
+        let stored = cfg.spawn.workspaces.clone();
+        (cfg, stored)
+    }
+
+    #[test]
+    fn default_workspace_prefills_standalone_only() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, stored) = presets_config(&tmp, &["a", "b"], Some("b"));
+        let mut f = build(&cfg);
+        assert_eq!(get(&f, &FieldId::Workspace).value, stored[1]);
+        assert_eq!(get(&f, &FieldId::WorkspaceFolder).value, "");
+        assert_eq!(try_submit(&f).map(|s| s.workspace), Err("name is required".to_string()));
+        set_value(&mut f, FieldId::Name, "x");
+        assert_eq!(try_submit(&f).unwrap().workspace, None, "an orchestrator is not pointed at the default");
+        set_value(&mut f, FieldId::Kind, "Standalone");
+        assert_eq!(try_submit(&f).unwrap().workspace.as_deref(), Some(stored[1].as_str()));
+    }
+
+    #[test]
+    fn left_right_cycle_presets_then_recents_on_both_workspace_fields() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let tmp = tempfile::tempdir().unwrap();
+        let (cfg, stored) = presets_config(&tmp, &["a", "b"], None);
+        let mut f = build(&cfg);
+        f.choices.recents = vec!["/r1".into()];
+        for id in [FieldId::WorkspaceFolder, FieldId::Workspace] {
+            f.focus = f.fields.iter().position(|x| x.id == id).unwrap();
+            step(&mut f, false);
+            assert_eq!(f.fields[f.focus].value, stored[0]);
+            step(&mut f, false);
+            step(&mut f, false);
+            assert_eq!(f.fields[f.focus].value, "/r1");
+            step(&mut f, false);
+            assert_eq!(f.fields[f.focus].value, stored[0], "wraps");
+            step(&mut f, true);
+            assert_eq!(f.fields[f.focus].value, "/r1", "Left wraps back");
+            f.fields[f.focus].value = "typed".into();
+            step(&mut f, true);
+            assert_eq!(f.fields[f.focus].value, "/r1", "typed text: Left starts from the last choice");
+        }
+    }
+
+    #[test]
+    fn cycling_does_nothing_without_choices_and_the_hint_follows_focus() {
+        let mut f = build(&AppConfig::default());
+        f.focus = f.fields.iter().position(|x| x.id == FieldId::Workspace).unwrap();
+        set_value(&mut f, FieldId::Workspace, "keep");
+        step(&mut f, false);
+        assert_eq!(get(&f, &FieldId::Workspace).value, "keep");
+        assert_eq!(workspace_hint(&f), None);
+        f.choices.presets = vec!["/p".into()];
+        assert_eq!(workspace_hint(&f).as_deref(), Some("←/→ cycles 1 preset and 0 recent folders"));
+        f.focus = 0;
+        assert_eq!(workspace_hint(&f), None);
     }
 
     #[test]

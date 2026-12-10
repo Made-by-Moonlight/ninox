@@ -12,9 +12,7 @@
 //! markdown styling (headings, bold, italic, inline code, fenced code,
 //! links, list markers). This is intentionally not a full CommonMark
 //! renderer: no block layout, no distinct heading sizes, no clickable
-//! links, no images. See
-//! docs/superpowers/specs/2026-08-26-orchestrator-plan-tracking-design.md
-//! for the trade-off this was chosen over.
+//! links, no images.
 //!
 //! Used by the orchestrator Plan panel (`components::plan_panel`) and the
 //! Marginalia PR-comment cards (`components::info_panel`) — both need

@@ -8,7 +8,7 @@ use iced::{
     widget::{button, column, container, pick_list, row, scrollable, text, text_input, Space},
     Alignment, Background, Border, Color, Element, Length,
 };
-use ninox_core::config::{EditorChoice, SendMechanism, ThemeVariant};
+use ninox_core::config::{EditorChoice, GuiView, SendMechanism, ThemeVariant};
 use ninox_ui_shared::settings_form::{self as form, Field, FieldId};
 
 use super::fleet_islands::seg_control;
@@ -30,9 +30,25 @@ pub struct SettingsState {
     pub drafts: Vec<(FieldId, String)>,
     /// Why the last change to a field was refused.
     pub errors: Vec<(FieldId, String)>,
+    /// Text in the "add a spawn workspace" field.
+    pub workspace_draft: String,
+    pub workspace_error: Option<String>,
+    /// Why preset entries are dropped, cached so `view` never touches the
+    /// filesystem; refreshed whenever the presets change.
+    pub workspace_issues: Vec<String>,
 }
 
 impl SettingsState {
+    pub fn for_config(config: &ninox_core::config::AppConfig) -> Self {
+        let mut s = Self::default();
+        s.refresh_workspace_issues(config);
+        s
+    }
+
+    pub fn refresh_workspace_issues(&mut self, config: &ninox_core::config::AppConfig) {
+        self.workspace_issues = ninox_core::spawn_workspaces::choices(config, [], 0).issues;
+    }
+
     pub fn draft(&self, id: &FieldId) -> Option<&str> {
         self.drafts.iter().find(|(f, _)| f == id).map(|(_, t)| t.as_str())
     }
@@ -140,7 +156,7 @@ fn section_row<'a>(section: SettingsSection, selected: bool) -> Element<'a, Mess
 
 fn section_body(app: &App, section: SettingsSection) -> Element<'_, Message> {
     match section {
-        SettingsSection::Appearance => appearance(app),
+        SettingsSection::Appearance => column![appearance(app), view_picker(app)].into(),
         SettingsSection::Agents => agents(app),
         SettingsSection::Harnesses => harnesses(app),
         SettingsSection::Messaging => messaging(app),
@@ -360,6 +376,52 @@ fn appearance(app: &App) -> Element<'_, Message> {
     )
 }
 
+const VIEW_CHOICES: [(GuiView, &str, &str); 3] = [
+    (GuiView::Agent, "Agents", "Session list beside the selected session's live terminal."),
+    (GuiView::Fleet, "Fleet", "Every fleet as a card, with what needs you up front."),
+    (GuiView::Swarm, "Swarm", "Every orchestrator and its workers on one map, with what needs you beside it."),
+];
+
+fn view_picker(app: &App) -> Element<'_, Message> {
+    let current = app.config.gui.view;
+    let rows = VIEW_CHOICES.iter().map(|&(view, name, blurb)| {
+        let selected = view == current;
+        button(
+            column![
+                text(name).size(12.5).font(SANS_BOLD).color(if selected { tokens::TEXT } else { tokens::DIM }),
+                text(blurb).size(11).font(SANS).color(tokens::DIM2),
+            ]
+            .spacing(2),
+        )
+        .on_press(Message::SettingsSet { id: FieldId::GuiView, text: view.as_str().to_string() })
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(move |_t, status| {
+            let hovered = matches!(status, button::Status::Hovered);
+            button::Style {
+                background: Some(Background::Color(if selected {
+                    tokens::PANEL2
+                } else if hovered {
+                    Color { a: 0.5, ..tokens::PANEL2 }
+                } else {
+                    Color::TRANSPARENT
+                })),
+                text_color: tokens::TEXT,
+                border: Border { color: if selected { tokens::TEAL } else { tokens::BORDER }, width: 1.0, radius: 6.0.into() },
+                ..Default::default()
+            }
+        })
+        .into()
+    });
+    let picker = column(rows.collect::<Vec<Element<Message>>>()).spacing(6);
+    labelled(
+        "View",
+        picker.into(),
+        Some("What the app opens on and what the first tab shows. Takes effect immediately.".to_string()),
+        error_line(app, &FieldId::GuiView),
+    )
+}
+
 fn model_picker<'a>(
     app: &'a App,
     harness: &str,
@@ -482,8 +544,65 @@ fn agents(app: &App) -> Element<'_, Message> {
             None,
         ),
         labelled("Open workspaces in", editor, editor_help, None),
+        spawn_workspaces(app),
     ]
     .into()
+}
+
+/// Preset folders offered when spawning, with the default marked.
+fn spawn_workspaces(app: &App) -> Element<'_, Message> {
+    let issues = &app.settings.workspace_issues;
+    let default = app.config.spawn.default_workspace.as_deref();
+    let mut list = column![].spacing(6);
+    for entry in &app.config.spawn.workspaces {
+        let is_default = default == Some(entry.as_str());
+        let problem = issues.iter().find(|i| i.starts_with(&format!("{entry}: ")));
+        let mut line = row![text(entry.clone()).font(MONO).size(12.5).width(Length::Fill).color(if problem.is_some() { tokens::RED } else { tokens::TEXT })]
+            .spacing(10)
+            .align_y(Alignment::Center);
+        line = line
+            .push(if is_default {
+                row![
+                    text("Default ✓").font(SANS_BOLD).size(11.5).color(tokens::TEAL),
+                    small_button("Clear default", tokens::DIM, Some(Message::SettingsWorkspaceDefault(None))),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                small_button("Make default", tokens::DIM, Some(Message::SettingsWorkspaceDefault(Some(entry.clone()))))
+            })
+            .push(small_button("Remove", tokens::DIM, Some(Message::SettingsWorkspaceRemove(entry.clone()))));
+        list = list.push(line);
+        if let Some(p) = problem {
+            list = list.push(help(p.clone()));
+        }
+    }
+    if app.config.spawn.workspaces.is_empty() {
+        list = list.push(help("No presets yet."));
+    }
+    let draft = &app.settings.workspace_draft;
+    let input = text_input("~/proj/my-repo", draft)
+        .on_input(Message::SettingsWorkspaceDraft)
+        .on_submit(Message::SettingsWorkspaceAdd)
+        .font(MONO)
+        .size(12.5)
+        .padding([7, 10])
+        .width(Length::Fixed(280.0))
+        .style(|_t, status| input_style(status));
+    let mut add = row![input, small_button("Add", tokens::TEAL, (!draft.trim().is_empty()).then_some(Message::SettingsWorkspaceAdd))]
+        .spacing(8)
+        .align_y(Alignment::Center);
+    if cfg!(target_os = "macos") {
+        add = add.push(small_button("Browse…", tokens::TEXT, Some(Message::SettingsWorkspaceBrowse)));
+    }
+    let error = app.settings.workspace_error.as_ref().map(|e| text(e.clone()).size(11).font(SANS).color(tokens::RED).into());
+    labelled(
+        "Spawn workspaces",
+        column![list, add.wrap()].spacing(10).into(),
+        Some("Folders offered as chips when spawning a session. The default is prefilled for a standalone session.".into()),
+        error,
+    )
 }
 
 fn harnesses(app: &App) -> Element<'_, Message> {

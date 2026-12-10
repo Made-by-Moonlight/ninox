@@ -6,7 +6,7 @@
 //! the Fleet tab's needs-you count is a passive pill inside the tab.
 
 use iced::{
-    widget::{button, column, container, row, text, Space},
+    widget::{button, canvas, column, container, row, text, Space},
     Alignment, Background, Border, Element, Length, Padding,
 };
 
@@ -74,7 +74,7 @@ struct Tab {
     on_press: Message,
 }
 
-/// The same bucket the Fleet tab's own islands total (MLOPS-5339 slice 2)
+/// The same bucket the Fleet tab's own islands total (PROJ-5339 slice 2)
 /// sums as `Island::summary.needs_you` — every non-orchestrator session
 /// `ninox_overview::status::classify_member` buckets as `NeedsYou` — so this
 /// badge can't drift from the Fleet tab's own count. Deliberately NOT
@@ -103,10 +103,12 @@ pub fn nav(app: &App) -> Element<'_, Message> {
         app.orchestrators.iter().map(|o| o.id.as_str()).collect();
     let needs_you = needs_you_count(app.sessions.values(), &orchestrator_ids);
 
+    let first_tab = app.config.gui.view;
     let tabs = [
         Tab {
-            label: "Fleet", key: "1",
-            active: matches!(app.view, View::Fleet),
+            label: first_tab.tab_label(), key: "1",
+            active: matches!(app.view, View::Fleet)
+                || (first_tab == ninox_core::config::GuiView::Agent && matches!(app.view, View::SessionDetail { .. })),
             count: (needs_you > 0).then_some(needs_you),
             on_press: Message::NavigateFleet,
         },
@@ -536,30 +538,84 @@ pub(crate) fn server_dot_state(server: &crate::app::ServerPanel) -> (iced::Color
     }
 }
 
-/// Minimal icon-style button: a plain ring, not a text label (round-1
-/// review feedback, item B9) and not a Unicode glyph — this codebase only
-/// trusts a small verified dingbat set (`⬡ ⌕ ✦ ☰ ⚑`, see `style::GLYPH`'s
-/// doc comment) to render via the bundled symbol font, none of which read as
-/// "settings", and an unverified codepoint (⚙) risks a missing glyph.
+/// Minimal icon-style button: a 12px 8-tooth cog with a centre hole in
+/// `tokens::DIM` (`TEXT` while the pointer is over the button). It is drawn on
+/// a 28px `canvas` that nearly fills the button, so hover tracks the whole
+/// button, and drawn rather than typeset because this codebase only trusts a
+/// small verified dingbat set (`⬡ ⌕ ✦ ☰ ⚑`, see `style::GLYPH`'s doc comment)
+/// to render via the bundled symbol font, and an unverified codepoint (⚙)
+/// risks a missing glyph.
 fn settings_icon_button() -> Element<'static, Message> {
-    button(
-        container(Space::new(0, 0))
-            .width(Length::Fixed(12.0))
-            .height(Length::Fixed(12.0))
-            .style(|_| container::Style {
-                border: Border { color: tokens::DIM, width: 1.5, radius: 6.0.into() },
-                ..Default::default()
-            }),
-    )
-    .on_press(Message::NavigateSettings)
-    .padding(10)
-    .style(|_t, status| button::Style {
-        background: matches!(status, button::Status::Hovered)
-            .then_some(Background::Color(tokens::PANEL2)),
-        border: Border { radius: 6.0.into(), ..Default::default() },
-        ..Default::default()
-    })
-    .into()
+    button(canvas(Cog).width(Length::Fixed(28.0)).height(Length::Fixed(28.0)))
+        .on_press(Message::NavigateSettings)
+        .padding(2)
+        .style(|_t, status| button::Style {
+            background: matches!(status, button::Status::Hovered)
+                .then_some(Background::Color(tokens::PANEL2)),
+            border: Border { radius: 6.0.into(), ..Default::default() },
+            ..Default::default()
+        })
+        .into()
+}
+
+struct Cog;
+
+impl<M> canvas::Program<M> for Cog {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: iced::Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        const TEETH: u32 = 8;
+        const HOLE_SIDES: u32 = 12;
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let color = if cursor.is_over(bounds) { tokens::TEXT } else { tokens::DIM };
+        let r = 6.0;
+        let c = iced::Point::new(bounds.width / 2.0, bounds.height / 2.0);
+        // Snapped to 1/16px: iced_tiny_skia 0.13 clips geometry whose float
+        // bounds differ from the clip by an ulp (software renderer only), which
+        // un-snapped trig coordinates trigger.
+        let at = |radius: f32, angle: f32| {
+            let snap = |v: f32| (v * 16.0).round() / 16.0;
+            iced::Point::new(snap(c.x + radius * angle.cos()), snap(c.y + radius * angle.sin()))
+        };
+        let step = std::f32::consts::TAU / TEETH as f32;
+        let (tip, root, hole) = (r, r * 0.74, r * 0.3);
+        let (tip_half, root_half) = (step * 0.2, step * 0.34);
+        let path = canvas::Path::new(|b| {
+            for i in 0..TEETH {
+                let a = i as f32 * step;
+                let edge = [(root, a - root_half), (tip, a - tip_half), (tip, a + tip_half), (root, a + root_half)];
+                for (j, (radius, angle)) in edge.into_iter().enumerate() {
+                    if i == 0 && j == 0 {
+                        b.move_to(at(radius, angle));
+                    } else {
+                        b.line_to(at(radius, angle));
+                    }
+                }
+            }
+            b.close();
+            for k in 0..HOLE_SIDES {
+                let p = at(hole, k as f32 * std::f32::consts::TAU / HOLE_SIDES as f32);
+                if k == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+            b.close();
+        });
+        frame.fill(
+            &path,
+            canvas::Fill { style: canvas::Style::Solid(color), rule: canvas::fill::Rule::EvenOdd },
+        );
+        vec![frame.into_geometry()]
+    }
 }
 
 /// `None` when there's nothing leftover (chip is hidden entirely, not just
@@ -652,7 +708,7 @@ mod tests {
         assert_eq!(needs_you_count(sessions.iter(), &orchestrator_ids), 0);
     }
 
-    /// The prompt-agent singleton (MLOPS-5415) is never a fleet member — it
+    /// The prompt-agent singleton is never a fleet member — it
     /// must never contribute to the "needs you" badge either.
     #[test]
     fn needs_you_count_excludes_the_prompt_agent_session() {

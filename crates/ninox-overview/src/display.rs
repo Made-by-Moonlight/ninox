@@ -1,10 +1,10 @@
-//! Shared "no ticket/internal text" display helper (MLOPS-5339 slice 4,
+//! Shared "no ticket/internal text" display helper (PROJ-5339 slice 4,
 //! carry-over 5a from the #254 review): card briefs and the GUI detail
 //! panel's Brief field both showed raw spawn prompts verbatim, ticket IDs
 //! and URLs included. `display_brief` strips ticket-id tokens
-//! (`MLOPS-5309`), URLs, and file-path-looking tokens, then keeps the first
+//! (`PROJ-5309`), URLs, and file-path-looking tokens, then keeps the first
 //! sentence that still has real content — so a prompt that's *entirely*
-//! boilerplate up to its first period (e.g. "Linear ticket: MLOPS-5184
+//! boilerplate up to its first period (e.g. "Linear ticket: PROJ-5184
 //! (https://…)." ) falls through to the next sentence instead of surfacing
 //! an empty/near-empty line. Lives here (not in `ninox-gui`) so the TUI can
 //! use it too.
@@ -277,7 +277,7 @@ fn is_repo_worktree_sentence(cleaned: &str) -> bool {
 /// then returns the first sentence left with at least [`MIN_CONTENT_WORDS`]
 /// of real content. Returns an empty string when nothing meets that bar —
 /// e.g. a prompt that's entirely ticket-reference boilerplate ("Linear
-/// ticket: MLOPS-5184 (https://…).") strips down to just a label fragment,
+/// ticket: PROJ-5184 (https://…).") strips down to just a label fragment,
 /// and callers already treat an empty brief as "nothing to show" rather
 /// than needing a guaranteed non-empty fallback that would surface that
 /// fragment as if it were real content.
@@ -312,19 +312,19 @@ mod tests {
 
     #[test]
     fn strips_ticket_id_and_file_path_keeping_the_one_real_sentence() {
-        let raw = "MLOPS-5309: implement docs/superpowers/specs/2026-10-20-fleet-overview-ui-vision.md — add the detail panel and action row described in the spec.";
+        let raw = "PROJ-5309: implement docs/specs/2026-10-20-fleet-overview-ui-vision.md — add the detail panel and action row described in the spec.";
         let result = display_brief(raw);
-        assert!(!result.contains("MLOPS-5309"), "ticket id must be stripped: {result}");
-        assert!(!result.contains("docs/superpowers"), "file path must be stripped: {result}");
+        assert!(!result.contains("PROJ-5309"), "ticket id must be stripped: {result}");
+        assert!(!result.contains("docs/specs"), "file path must be stripped: {result}");
         assert!(result.contains("add the detail panel and action row"), "real content must survive: {result}");
     }
 
     #[test]
     fn skips_a_boilerplate_linear_ticket_sentence_for_the_real_one_after_it() {
-        let raw = "Linear ticket: MLOPS-5184 (https://linear.app/example/issue/MLOPS-5184/some-slug). Fix the dangling pointer in the poller. Also clean up the tests.";
+        let raw = "Linear ticket: PROJ-5184 (https://tracker.example.com/issue/PROJ-5184/some-slug). Fix the dangling pointer in the poller. Also clean up the tests.";
         let result = display_brief(raw);
-        assert!(!result.contains("MLOPS-5184"), "ticket id must be stripped: {result}");
-        assert!(!result.contains("linear.app"), "url must be stripped: {result}");
+        assert!(!result.contains("PROJ-5184"), "ticket id must be stripped: {result}");
+        assert!(!result.contains("tracker.example.com"), "url must be stripped: {result}");
         assert!(!result.to_lowercase().contains("linear ticket"), "boilerplate label sentence must be skipped: {result}");
         assert_eq!(result, "Fix the dangling pointer in the poller.");
     }
@@ -358,7 +358,7 @@ mod tests {
         // The surviving label words ("Repo:", "worktree", "at") clear
         // MIN_CONTENT_WORDS on their own once the path token itself is
         // stripped — must be recognized and skipped as a unit regardless.
-        let raw = "Repo: worktree at /Users/dev/proj/ninox/.claude/worktrees/v1-mlops-5350-tui-islands. Fix the dangling pointer in the poller.";
+        let raw = "Repo: worktree at /Users/alice.smith/proj/ninox/.claude/worktrees/v1-proj-5350-tui-islands. Fix the dangling pointer in the poller.";
         let result = display_brief(raw);
         assert!(!result.to_lowercase().contains("repo:"), "boilerplate label sentence must be skipped: {result}");
         assert!(!result.to_lowercase().contains("worktree"), "{result}");
@@ -367,13 +367,13 @@ mod tests {
 
     #[test]
     fn returns_empty_when_the_entire_input_is_just_repo_worktree_boilerplate() {
-        let raw = "Repo: worktree at /Users/dev/proj/ninox/.claude/worktrees/v1-mlops-5350-tui-islands.";
+        let raw = "Repo: worktree at /Users/alice.smith/proj/ninox/.claude/worktrees/v1-proj-5350-tui-islands.";
         assert_eq!(display_brief(raw), "");
     }
 
     #[test]
     fn a_bare_worktree_label_with_no_repo_prefix_is_also_skipped() {
-        let raw = "Worktree: /Users/dev/proj/ninox/.claude/worktrees/v1-mlops-5350-tui-islands. Also clean up the tests.";
+        let raw = "Worktree: /Users/alice.smith/proj/ninox/.claude/worktrees/v1-proj-5350-tui-islands. Also clean up the tests.";
         assert_eq!(display_brief(raw), "Also clean up the tests.");
     }
 
@@ -384,7 +384,7 @@ mod tests {
         // (callers already treat an empty brief as "nothing to show")
         // rather than surface the stripped remnant ("Linear ticket:.") as
         // if it were real content.
-        let raw = "Linear ticket: MLOPS-5184 (https://linear.app/example/issue/MLOPS-5184/some-slug).";
+        let raw = "Linear ticket: PROJ-5184 (https://tracker.example.com/issue/PROJ-5184/some-slug).";
         assert_eq!(display_brief(raw), "");
     }
 
@@ -401,23 +401,23 @@ mod tests {
 
     #[test]
     fn is_ticket_id_matches_project_dash_number_only() {
-        assert!(is_ticket_id("MLOPS-5309"));
-        assert!(is_ticket_id("MLOPS-5309:"));
+        assert!(is_ticket_id("PROJ-5309"));
+        assert!(is_ticket_id("PROJ-5309:"));
         assert!(!is_ticket_id("re-implement"));
         assert!(!is_ticket_id("already-done-here"));
     }
 
     #[test]
     fn is_url_requires_an_http_scheme() {
-        assert!(is_url("https://linear.app/x"));
-        assert!(is_url("(https://linear.app/x)."));
+        assert!(is_url("https://tracker.example.com/x"));
+        assert!(is_url("(https://tracker.example.com/x)."));
         assert!(!is_url("not-a-url"));
     }
 
     #[test]
     fn is_path_requires_a_slash_and_path_safe_characters() {
-        assert!(is_path("docs/superpowers/specs/2026-10-20-vision.md"));
-        assert!(!is_path("https://linear.app/x"));
+        assert!(is_path("docs/specs/2026-10-20-vision.md"));
+        assert!(!is_path("https://tracker.example.com/x"));
         assert!(!is_path("and/or"));
     }
 
@@ -427,7 +427,7 @@ mod tests {
         assert!(is_repo_slug("octocat/repo2"));
         assert!(!is_repo_slug("and/or"), "a common word pair must not match");
         assert!(!is_repo_slug("his/her"));
-        assert!(!is_repo_slug("docs/superpowers/specs/x.md"), "multi-slash paths are is_path's job, not this");
+        assert!(!is_repo_slug("docs/specs/x.md"), "multi-slash paths are is_path's job, not this");
     }
 
     #[test]

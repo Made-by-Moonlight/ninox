@@ -353,6 +353,19 @@ pub struct QueueView {
 }
 
 pub fn queue_view(store: &Store, config: &AppConfig) -> anyhow::Result<QueueView> {
+    scoped_view(store, config, false)
+}
+
+/// [`queue_view`] for the archived fleets only.
+pub fn archived_view(store: &Store, config: &AppConfig) -> anyhow::Result<QueueView> {
+    scoped_view(store, config, true)
+}
+
+fn scoped_view(store: &Store, config: &AppConfig, archived_only: bool) -> anyhow::Result<QueueView> {
+    let archived: std::collections::HashSet<String> = store.archived_tree_ids()?;
+    let in_archived = |s: &ninox_core::types::Session| {
+        archived.contains(&s.id) || s.orchestrator_id.as_ref().is_some_and(|o| archived.contains(o))
+    };
     let mut sessions = store.list_sessions()?;
     let mut orchestrators = store.list_orchestrators()?;
     let queue = store.list_queue()?;
@@ -362,6 +375,8 @@ pub fn queue_view(store: &Store, config: &AppConfig) -> anyhow::Result<QueueView
             orchestrators.push(ninox_core::types::Orchestrator { id: s.id.clone(), name: s.name.clone(), created_at: s.started_at });
         }
     }
+    sessions.retain(|s| in_archived(s) == archived_only);
+    orchestrators.retain(|o| archived.contains(&o.id) == archived_only);
     Ok(QueueView {
         sessions,
         orchestrators,

@@ -283,6 +283,10 @@ pub async fn relaunch_in_place(
     stream_pty: bool,
 ) -> Result<Vec<String>, String> {
     let id = req.session.id.clone();
+    // Before anything is killed: an archived fleet is read-only until it is revived.
+    if engine.store.is_archived_session(&id).unwrap_or(false) {
+        return Err(format!("{id} belongs to an archived fleet — unarchive it first"));
+    }
     // A Resume/Re-file of a session still waiting in the restore queue
     // starts it now: take it out of line, keeping its held messages for
     // delivery below. (A no-op for a restore the queue itself launched.)
@@ -290,7 +294,10 @@ pub async fn relaunch_in_place(
     let _ = ninox_core::runtime::kill_session(&id).await;
     if req.is_orchestrator {
         maybe_clear_dead_orchestrator_identity(&engine.store, &id).await;
-        reseed_custom_workspace(&engine.store, &id, config, &req.session.agent_type).await?;
+        if let Err(e) = reseed_custom_workspace(&engine.store, &id, config, &req.session.agent_type).await {
+            settle_failed_relaunch(&engine, &id, &req.failure_status);
+            return Err(e);
+        }
     }
     // The worktree may have been torn down since the session ran (merge
     // cleanup, manual prune). Recreate it at the same path — claude-code
@@ -310,6 +317,7 @@ pub async fn relaunch_in_place(
         if let Err(e) = seed_permissions_for_type_name(
             std::path::Path::new(&req.plan.workspace), &req.session.agent_type, req.session.worker_type.as_deref(), config,
         ) {
+            settle_failed_relaunch(&engine, &id, &req.failure_status);
             return Err(format!("{id}: {e:#}"));
         }
     }
@@ -354,6 +362,18 @@ pub async fn relaunch_in_place(
         });
     }
     launched
+}
+
+/// The pane was killed before a relaunch step failed: leave the row in the
+/// status the caller chose for a failed relaunch, never Working with no pane.
+fn settle_failed_relaunch(engine: &Engine, id: &str, failure_status: &SessionStatus) {
+    let store = &engine.store;
+    let at = failure_status.is_terminal().then(|| chrono::Utc::now().timestamp_millis());
+    if store.set_session_status(id, failure_status, at).unwrap_or(false) {
+        if let Ok(Some(row)) = store.get_session(id) {
+            engine.emit(ninox_core::events::Event::SessionUpdated(row, ninox_core::types::SessionFields::STATUS));
+        }
+    }
 }
 
 /// The native folder chooser, where the platform has one ready (macOS
@@ -417,8 +437,7 @@ pub async fn reseed_all_custom_workspaces(store: &Store, config: &ninox_core::co
 const DEAD_PID_POLL: Duration = Duration::from_millis(200);
 const DEAD_PID_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Orchestrator-only half of [`relaunch_in_place`]'s restart-identity fix
-/// (see `docs/superpowers/specs/2026-10-22-orchestrator-identity-restart-design.md`):
+/// Orchestrator-only half of [`relaunch_in_place`]'s restart-identity fix:
 /// if `orchestrator_id` has a persisted runtime identity whose root pid is
 /// confirmed dead within a short bounded wait, clear it so the orchestrator's
 /// next authorized action re-migrates a fresh identity from whichever pane
@@ -851,6 +870,9 @@ pub(crate) fn ensure_statusline_settings(
     }
     stop_hooks.push(hook("worker-status hook-stop"));
     prompt_hooks.push(hook("worker-status hook-prompt"));
+    // Always on, whatever the messaging mechanism: grants are rendered from
+    // the store by this hook, never from message text.
+    prompt_hooks.push(hook("grant drain-prompt"));
     ninox_core::identity::push_prompt_hook(config, &ninox_bin_quoted, &mut prompt_hooks);
     let mut hooks = serde_json::json!({
         "Stop":             [{ "hooks": stop_hooks }],
@@ -858,6 +880,10 @@ pub(crate) fn ensure_statusline_settings(
         "PermissionRequest": [{
             "matcher": ninox_core::worker_status::PERMISSION_REQUEST_MATCHER,
             "hooks": [hook("worker-status hook-permission")]
+        }],
+        "PostToolUse": [{
+            "matcher": ninox_core::worker_status::TASK_LIST_MATCHER,
+            "hooks": [hook("worker-status hook-tasks")]
         }]
     });
     // Footer, Definition of done and identity, on every SessionStart source.
@@ -891,9 +917,10 @@ pub(crate) fn ensure_statusline_settings(
         let _ = git_exclude_add(worktree_path, &format!(".claude/{}", hook.script_name));
         pre_tool_use.push(serde_json::json!({
             "matcher": hook.matcher,
-            "hooks": [{"type": "command", "command": format!("node .claude/{}", hook.script_name), "timeout": 5}]
+            "hooks": [{"type": "command", "command": format!("node .claude/{}", hook.script_name), "timeout": ninox_core::worker_status::HOOK_TIMEOUT_SECS}]
         }));
     }
+    pre_tool_use.push(serde_json::json!({ "hooks": [hook("grant pre-tool-use")] }));
     settings["hooks"]["PreToolUse"] = serde_json::Value::Array(pre_tool_use);
 
     // A settings.json checked into the branch is the repo's, not ours to
@@ -1097,17 +1124,14 @@ async fn seed_worker_skill(workspace: &str, skills_rel: &str, name: &str, conten
 /// never fatal to the spawn — mirroring how `setup_orchestrator_root`'s own
 /// failures are handled in `main.rs`.
 ///
-/// Every harness gets the same registry skills in `.agents/skills`, as well
-/// as `.claude/skills`. A harness can also specify an additional directory.
+/// `harness` selects extra skills directories beyond `.claude/skills` (pi
+/// reads `.agents/skills`); every directory is written from the same
+/// registry loop, so they cannot drift.
 pub async fn seed_worker_skills(workspace: &str, config: &ninox_core::config::AppConfig, harness: &str) {
     use ninox_core::capabilities::{for_audience, Audience};
 
-    let mut dirs = vec![".claude/skills".to_string(), ".agents/skills".to_string()];
-    if let Some(dir) = config.registry().spec(harness).extra_skills_dir {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
+    let mut dirs = vec![".claude/skills".to_string()];
+    dirs.extend(config.registry().spec(harness).extra_skills_dir);
     for cap in for_audience(Audience::Worker) {
         if !(cap.enabled)(config) {
             continue;
@@ -1364,8 +1388,12 @@ mod tests {
         assert_eq!(stop_cmds.len(), 1, "only the status hook when inbox is off: {stop_cmds:?}");
         assert!(stop_cmds[0].ends_with("worker-status hook-stop"), "{stop_cmds:?}");
         let prompt_cmds = hook_commands(&settings, "UserPromptSubmit");
-        assert_eq!(prompt_cmds.len(), 1, "{prompt_cmds:?}");
+        assert_eq!(prompt_cmds.len(), 2, "{prompt_cmds:?}");
         assert!(prompt_cmds[0].ends_with("worker-status hook-prompt"), "{prompt_cmds:?}");
+        assert!(
+            prompt_cmds[1].ends_with("grant drain-prompt"),
+            "the grant drain must be installed even with inbox messaging off: {prompt_cmds:?}"
+        );
     }
 
     #[tokio::test]
@@ -1385,16 +1413,30 @@ mod tests {
                 && e["hooks"][0]["command"].as_str().unwrap().ends_with("worker-status hook-needs-input")),
             "needs-input PreToolUse entry missing: {pre_tool_use:?}",
         );
+        assert!(
+            pre_tool_use.iter().any(|e| e.get("matcher").is_none()
+                && e["hooks"][0]["command"].as_str().unwrap().ends_with("grant pre-tool-use")),
+            "unmatched grant PreToolUse entry missing: {pre_tool_use:?}",
+        );
 
         let permission_cmds = hook_commands(&settings, "PermissionRequest");
         assert_eq!(permission_cmds.len(), 1, "{permission_cmds:?}");
         assert!(permission_cmds[0].ends_with("worker-status hook-permission"), "{permission_cmds:?}");
+        assert!(!permission_cmds.iter().any(|c| c.contains("grant")), "no grant answers a dialog: {permission_cmds:?}");
 
         let permission_entry = &settings["hooks"]["PermissionRequest"][0];
         assert_eq!(
             permission_entry["matcher"], "Bash|Write|Edit|MultiEdit|NotebookEdit|WebFetch",
             "PermissionRequest must be scoped to tools that can actually need permission, \
              not left unmatched (which fires the hook subprocess on every tool call): {permission_entry:?}",
+        );
+
+        let task_cmds = hook_commands(&settings, "PostToolUse");
+        assert_eq!(task_cmds.len(), 1, "{task_cmds:?}");
+        assert!(task_cmds[0].ends_with("worker-status hook-tasks"), "{task_cmds:?}");
+        assert_eq!(
+            settings["hooks"]["PostToolUse"][0]["matcher"],
+            ninox_core::worker_status::TASK_LIST_MATCHER,
         );
     }
 
@@ -1440,6 +1482,34 @@ mod tests {
             .flatten()
             .filter_map(|hook| hook["command"].as_str().map(String::from))
             .collect()
+    }
+
+    #[tokio::test]
+    async fn create_worker_worktree_registers_every_hook_with_the_shared_timeout() {
+        let _iso = ninox_core::test_isolation::isolate();
+        let repo = init_git_repo();
+        let mut config = cfg(true);
+        config.role_rehydration.enabled = true;
+        let worktree = create_worker_worktree(repo.to_str().unwrap(), "test-session-timeouts", true, &config).await.unwrap();
+        let settings: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(std::path::Path::new(&worktree).join(".claude").join("settings.local.json")).unwrap(),
+        ).unwrap();
+
+        let mut seen = Vec::new();
+        for (event, groups) in settings["hooks"].as_object().unwrap() {
+            for hook in groups.as_array().unwrap().iter().flat_map(|g| g["hooks"].as_array().unwrap()) {
+                let command = hook["command"].as_str().unwrap();
+                if command.contains("subagent-blocker") { continue; }
+                assert_eq!(
+                    hook["timeout"], ninox_core::worker_status::HOOK_TIMEOUT_SECS,
+                    "{event}: {command}",
+                );
+                seen.push(command.to_string());
+            }
+        }
+        assert!(seen.iter().any(|c| c.ends_with("worker-status hook-prompt")), "{seen:?}");
+        assert!(seen.iter().any(|c| c.ends_with("identity-hook prompt")), "{seen:?}");
+        assert!(seen.iter().any(|c| c.starts_with("node ")), "guard script entry missing: {seen:?}");
     }
 
     #[tokio::test]
@@ -1586,7 +1656,7 @@ mod tests {
         assert!(ninox_core::worker_status::worker_status_hooks_installed(worktree));
     }
 
-    /// MLOPS-4716: a worker worktree's seeded `.claude` files (settings.local.json,
+    /// PROJ-4716: a worker worktree's seeded `.claude` files (settings.local.json,
     /// skill markdown) must be invisible to git regardless of the target
     /// repo's own `.gitignore` — `init_git_repo` deliberately writes none, so
     /// this exercises the real-world case of a repo with zero `.claude`
@@ -2216,21 +2286,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_builtin_harness_gets_the_registry_skills() {
-        let _iso = ninox_core::test_isolation::isolate();
-        let config = cfg(true);
-        for harness in config.registry().names() {
-            let dir = tempfile::tempdir().unwrap();
-            let ws = dir.path().to_str().unwrap();
-            seed_worker_skills(ws, &config, &harness).await;
-            for cap in ninox_core::capabilities::for_audience(ninox_core::capabilities::Audience::Worker) {
-                if !(cap.enabled)(&config) { continue; }
-                if let Some(md) = cap.worker_md {
-                    let path = dir.path().join(".agents/skills").join(cap.name).join("SKILL.md");
-                    assert_eq!(std::fs::read_to_string(path).unwrap(), md, "{harness}: {}", cap.name);
-                }
-            }
-        }
+    async fn claude_workers_get_no_agents_skills_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_str().unwrap().to_string();
+        seed_worker_skills(&ws, &cfg(true), "claude-code").await;
+        assert!(!dir.path().join(".agents").exists());
     }
 
     #[tokio::test]

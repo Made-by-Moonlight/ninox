@@ -15,7 +15,7 @@
 //! `MemberStatus::NeedsYou`, [`IslandSummary::needs_you`], or
 //! [`Island::needs_attention`] — those are reserved for the user-facing
 //! causes `classify_member` already covers (blocked activity, CI failure,
-//! and eventually the MLOPS-5184 "ninox user-request" feature, once it
+//! and eventually the PROJ-5184 "ninox user-request" feature, once it
 //! ships and can feed `classify_member`'s `has_pending_user_request`).
 
 use crate::node::NodeId;
@@ -129,7 +129,7 @@ pub fn build_islands(snapshot: &FleetSnapshot, machine_health: &HashMap<String, 
         });
 
         // `false`: no real "pending user request" source exists on v1 yet
-        // (MLOPS-5184 hasn't shipped) — this is where it will plug in once
+        // (PROJ-5184 hasn't shipped) — this is where it will plug in once
         // it does. The work-request queue below is a separate, orchestrator-
         // facing signal that must never reach `classify_member`.
         let status = classify_member(&m.session, false);

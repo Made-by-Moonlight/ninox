@@ -43,6 +43,17 @@ pub struct CursorKey {
     pub number:     u64,
 }
 
+fn write_cursor(conn: &rusqlite::Connection, key: &CursorKey, cursor: &PrCursor, now: i64) -> Result<()> {
+    let json = serde_json::to_string(cursor)?;
+    conn.execute(
+        "INSERT INTO pr_event_cursors (subscriber, repo, number, cursor, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (subscriber, repo, number) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
+        params![key.subscriber, key.repo, key.number as i64, json, now],
+    )?;
+    Ok(())
+}
+
 impl Store {
     /// `None` for a subscription never observed (or one whose stored cursor
     /// no longer parses, which then re-baselines rather than failing).
@@ -59,14 +70,26 @@ impl Store {
     }
 
     pub fn save_pr_event_cursor(&self, key: &CursorKey, cursor: &PrCursor, now: i64) -> Result<()> {
-        let json = serde_json::to_string(cursor)?;
+        write_cursor(&self.conn.lock().unwrap(), key, cursor, now)
+    }
+
+    /// [`Self::save_pr_event_cursor`] and `events` in one transaction: either
+    /// the cursor advances and the events are logged, or neither, so a failed
+    /// write can't lose events or (on retry) log them twice.
+    pub fn save_pr_event_cursor_with_fleet_events(
+        &self,
+        key: &CursorKey,
+        cursor: &PrCursor,
+        now: i64,
+        events: &[crate::store::NewFleetEvent],
+    ) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "INSERT INTO pr_event_cursors (subscriber, repo, number, cursor, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT (subscriber, repo, number) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at",
-            params![key.subscriber, key.repo, key.number as i64, json, now],
-        )?;
+        let tx = conn.unchecked_transaction()?;
+        for ev in events {
+            super::fleet_events::insert_fleet_event(&tx, ev)?;
+        }
+        write_cursor(&tx, key, cursor, now)?;
+        tx.commit()?;
         Ok(())
     }
 

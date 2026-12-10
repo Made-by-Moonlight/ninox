@@ -55,7 +55,7 @@ const TABS_GAP: f32 = 8.0;
 const TABS_H: f32 = 38.0;
 const RULE: f32 = 1.0;
 const STAGE_PAD_V: f32 = 14.0;
-const STAGE_PAD_L: f32 = 20.0;
+pub(crate) const STAGE_PAD_L: f32 = 20.0;
 const STAGE_PAD_R: f32 = 16.0;
 const FRAME_BAR_H: f32 = 30.0;
 const FRAME_FOOT_H: f32 = 36.0;
@@ -109,6 +109,8 @@ pub enum DetailPanel {
     /// the same layout/resize mechanics as `Split`, with `plan_pane`
     /// instead of the side panel.
     Plan,
+    /// Orchestrator-only: the user approvals forwarded to its workers.
+    Grants,
 }
 
 impl DetailPanel {
@@ -128,6 +130,7 @@ pub fn tabs_for(is_orchestrator: bool) -> &'static [(DetailPanel, &'static str)]
         &[
             (DetailPanel::Terminal, "Terminal"),
             (DetailPanel::Plan, "Plan"),
+            (DetailPanel::Grants, "Grants"),
         ]
     } else {
         &[
@@ -145,8 +148,9 @@ pub fn tabs_for(is_orchestrator: bool) -> &'static [(DetailPanel, &'static str)]
 pub fn effective_panel(panel: DetailPanel, is_orchestrator: bool) -> DetailPanel {
     match (is_orchestrator, panel) {
         (true, DetailPanel::Plan) => DetailPanel::Plan,
+        (true, DetailPanel::Grants) => DetailPanel::Grants,
         (true, _) => DetailPanel::Terminal,
-        (false, DetailPanel::Plan) => DetailPanel::Split,
+        (false, DetailPanel::Plan | DetailPanel::Grants) => DetailPanel::Split,
         (false, other) => other,
     }
 }
@@ -475,7 +479,10 @@ fn breadcrumb<'a>(app: &'a App, session: &'a Session) -> Element<'a, Message> {
         .as_deref()
         .and_then(|oid| app.orchestrators.iter().find(|o| o.id == oid));
     let mut items: Vec<Element<Message>> = vec![
-        crumb_link("Fleet".into(), Message::NavigateFleet),
+        crumb_link(
+            if app.config.gui.view == ninox_core::config::GuiView::Swarm { "← Swarm" } else { "Fleet" }.into(),
+            Message::NavigateFleet,
+        ),
         sep().into(),
     ];
     if let Some(o) = orch {
@@ -1286,26 +1293,26 @@ fn term_frame<'a>(app: &'a App, session: &'a Session) -> Element<'a, Message> {
     ])
     .width(Length::Fill)
     .height(Length::Fill)
-    .clip(true)
-    .style(move |_| container::Style {
-        background: Some(Background::Color(tokens::BG)),
-        border: Border {
-            color: border,
-            width: 1.0,
-            radius: 8.0.into(),
-        },
-        ..Default::default()
-    });
+    .clip(true);
+    stage_frame(frame.into(), border)
+}
 
+/// The inset surface the Terminal, Plan and Grants tabs sit in: darker
+/// background, rounded border, stage padding.
+fn stage_frame<'a>(inner: Element<'a, Message>, border: iced::Color) -> Element<'a, Message> {
+    let frame = container(inner)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(move |_| container::Style {
+            background: Some(Background::Color(tokens::BG)),
+            border: Border { color: border, width: 1.0, radius: 8.0.into() },
+            ..Default::default()
+        });
     container(frame)
         .width(Length::Fill)
         .height(Length::Fill)
-        .padding(Padding {
-            top: STAGE_PAD_V,
-            right: STAGE_PAD_R,
-            bottom: STAGE_PAD_V,
-            left: STAGE_PAD_L,
-        })
+        .padding(Padding { top: STAGE_PAD_V, right: STAGE_PAD_R, bottom: STAGE_PAD_V, left: STAGE_PAD_L })
         .into()
 }
 
@@ -1411,6 +1418,17 @@ fn side_panel<'a>(app: &'a App, session: &'a Session) -> Element<'a, Message> {
         "Brains",
         field_box(
             text(ninox_core::brain_set::session_brains_line(session, &app.config))
+                .size(12)
+                .font(SANS)
+                .color(BODY_FG)
+                .into(),
+        ),
+    ));
+
+    items.extend(side_section(
+        "Grants",
+        field_box(
+            text(ninox_core::grants_view::worker_summary(&app.grants, &session.id))
                 .size(12)
                 .font(SANS)
                 .color(BODY_FG)
@@ -1574,6 +1592,9 @@ pub fn session_detail<'a>(
         .padding(20)
         .into();
     };
+    if app.config.gui.view == ninox_core::config::GuiView::Agent {
+        return term_frame(app, session);
+    }
     let is_orchestrator = app.orchestrators.iter().any(|o| o.id == session_id);
     let active = effective_panel(*panel, is_orchestrator);
 
@@ -1597,6 +1618,7 @@ pub fn session_detail<'a>(
         }
         DetailPanel::Inspector => inspector_panel(app, session),
         DetailPanel::Diff => diff_panel(app, session_id),
+        DetailPanel::Grants => stage_frame(crate::components::grants_panel::grants_panel(app, session_id), tokens::BORDER),
         DetailPanel::Plan => row![
             term_frame(app, session),
             App::drag_handle(DragTarget::InfoPanel, tokens::BORDER),
@@ -1778,7 +1800,7 @@ mod tests {
     #[test]
     fn orchestrators_keep_terminal_and_plan() {
         let panels: Vec<DetailPanel> = tabs_for(true).iter().map(|(p, _)| *p).collect();
-        assert_eq!(panels, [DetailPanel::Terminal, DetailPanel::Plan]);
+        assert_eq!(panels, [DetailPanel::Terminal, DetailPanel::Plan, DetailPanel::Grants]);
     }
 
     #[test]
@@ -1790,6 +1812,7 @@ mod tests {
             DetailPanel::Inspector,
             DetailPanel::Diff,
             DetailPanel::Plan,
+            DetailPanel::Grants,
         ] {
             for orch in [false, true] {
                 let shown = effective_panel(panel, orch);
@@ -1821,6 +1844,7 @@ mod tests {
         assert!(!DetailPanel::Info.shows_terminal());
         assert!(!DetailPanel::Inspector.shows_terminal());
         assert!(!DetailPanel::Diff.shows_terminal());
+        assert!(!DetailPanel::Grants.shows_terminal());
     }
 
     #[test]

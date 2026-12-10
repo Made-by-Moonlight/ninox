@@ -188,8 +188,7 @@ with offset shadow. Esc closes.
 
 ### V. Settings — the appendix
 
-> **Implemented 2026-07-05** (`feat/settings-harnesses`; plan:
-> `docs/superpowers/plans/2026-07-05-settings-appendix.md`). Deliberate
+> **Implemented 2026-07-05** (`feat/settings-harnesses`). Deliberate
 > deltas from the text below: substituted launch args are shell-quoted
 > (semantically identical to the old commands); a `[harnesses.<name>]`
 > config entry replaces the builtin spec wholesale (the Settings toggle

@@ -191,6 +191,7 @@ pub fn health_status(row: &RemoteRow, monitoring_enabled: bool) -> (&'static str
         Some(MachineHealth::Connected) => ("reachable", tokens::GREEN),
         Some(MachineHealth::Reconnecting) => ("unreachable", tokens::AMBER),
         Some(MachineHealth::Unreachable) => ("unreachable", tokens::RED),
+        Some(MachineHealth::NeedsRepair) => ("needs repair", tokens::RED),
         None => ("checking", tokens::DIM),
     }
 }
